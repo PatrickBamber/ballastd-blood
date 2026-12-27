@@ -1,10 +1,56 @@
 # ballastd-blood
 
 A native implementation of the core of ballastd in the [Blood](https://github.com/anomalyco/blood) language.
-It hands out leases and memory reservations on a machine whose memory is shared by CPU and GPU, and it admits
-new work only when that work fits above a safety floor.
+Parallel AI coding agents (Claude Code, Codex and similar) and local models compete for memory on a machine where
+CPU and GPU share it. The daemon hands out leases and memory reservations for that work, and it admits new work
+only when it fits above a safety floor.
 
 This is an experiment. Blood is pre-alpha software (0.0.25 here). Use the Python ballastd for real work.
+
+## Benchmarks
+
+Measured against Python ballastd v0.6.3 on the same machine. All values are medians.
+
+| Measure | Blood | Python | Ratio |
+|---|---|---|---|
+| Cold start to first `/health` | 16.443 ms | 260.885 ms | 15.9x |
+| Lease acquire | 2.125 ms | 28.073 ms | 13.2x |
+| Lease release, just after acquire | 2.202 ms | 11.633 ms | 5.3x |
+| RSS idle, 3 s after start | 2.8 MiB | 58.5 MiB | 20.9x |
+| RSS with 20 leases and 20 reservations | 21.0 MiB | 78.9 MiB | 3.8x |
+
+- The benchmark was run on the binary of fix round 2 and not repeated after round 3.
+- The workload is `sleep`. Real model servers take seconds to load, so users would barely notice the faster acquire.
+- Releasing a lease that was held for seconds takes about as long in both, 2.0 s at the median and up to 3.3 s.
+  The kernel sets that time.
+- This is not a replacement for the Python daemon. It has only the core, and Blood is pre-alpha.
+
+The full method, percentiles and limits are in [REPORT.md](REPORT.md).
+
+## Platform roadmap
+
+| Version | Platform | State |
+|---|---|---|
+| v0.1.0 | Linux | [Released](https://github.com/PatrickBamber/ballastd-blood/releases/tag/v0.1.0) |
+| v0.2.0 | macOS with Apple Silicon | In development, [pull request #1](https://github.com/PatrickBamber/ballastd-blood/pull/1) |
+| v0.3.0 | Windows | Next |
+
+## Live dogfooding
+
+The daemon ran as an isolated systemd user service on Linux ARM64. Claude Code 2.1.358 drove it over the stdio MCP server.
+
+The first live pass found three bugs, all fixed since:
+
+- A leased workload that exited by itself with exit code 0 was recorded as `failed`, and no exit code was exposed.
+- `release_lease` on a lease whose workload had already exited returned `unknown_lease`, the same as for a lease that
+  never existed.
+- SIGTERM during an active lease stopped the workload and left no orphans, but logged no `daemon.stop` audit line.
+
+On the second live pass Claude Code reported all six steps passed in both runs:
+
+- **Run 1:** a pytest workload exited by itself. The release then returned `already_exited` true, outcome `completed`
+  and exit code 0.
+- **Run 2:** a `mem-256` workload was released while still held. Nothing was left behind.
 
 ## What is here
 
