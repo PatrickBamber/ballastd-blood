@@ -1,0 +1,147 @@
+namespace ballast.daemon
+
+priv fn num_of(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+}
+
+priv fn str_of(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) { x.as_str() } else { .None }
+}
+
+priv fn damaged(detail: str) -> StoreError {
+    StoreError { detail: detail.clone() }
+}
+
+priv fn replay(mut e: Engine, record: str) fails { StoreError } {
+    let v = std.json.Value.parse(record) ?? fail damaged("a journal record is not JSON")
+    let kind = str_of(v, "t") ?? ""
+    let id = num_of(v, "lease")
+    if kind == "boot" {
+        e.core.redo(.Serial(num_of(v, "serial")))
+    } else if kind == "lease" {
+        let name = str_of(v, "spec") ?? ""
+        let spec: Option<u64> = .None
+        for i in 0..e.cfg.specs.len() {
+            if e.cfg.specs[i].name == name { spec = .Some(i) }
+        }
+        let .Some(at) = spec else { fail damaged("the journal holds a lease of '$name', which the configuration no longer has") }
+        let charge: Vec<u64> = []
+        if v.get_view("charge") is .Some(list) {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(n) { charge.push(n.as_u64() ?? 0) }
+            }
+        }
+        if charge.len() != e.cfg.pools.len() { fail damaged("the journal was written for another topology") }
+        let used: Vec<u64> = []
+        for _ in charge { used.push(0) }
+        e.core.redo(.Grant(ballast.core.Job { lease: id, owner: str_of(v, "owner") ?? "", phase: .Starting, charge, used, armed: num_of(v, "armed"), renewed: num_of(v, "renewed"), ttl: num_of(v, "ttl"), idle: num_of(v, "idle") }))
+        e.procs.push(Proc { lease: id, wid: str_of(v, "wid") ?? "", spec: at, scope: str_of(v, "scope") ?? "" })
+    } else if kind == "run" {
+        if e.proc_at(id) is .Some(at) {
+            e.procs[at].pid = num_of(v, "pid").to_u32()
+            e.procs[at].ticks = num_of(v, "ticks")
+        }
+        e.core.redo(.Run(id))
+    } else if kind == "renew" {
+        e.core.redo(.Renew { lease: id, at: num_of(v, "at") })
+    } else if kind == "stop" {
+        e.core.redo(.Stop(id))
+    } else if kind == "end" {
+        e.core.redo(.End(id))
+        e.procs.retain({ p => p.lease != id })
+    } else if kind == "hold" {
+        let hold = num_of(v, "id")
+        let pool = str_of(v, "pool") ?? ""
+        let found: Option<u64> = .None
+        for i in 0..e.cfg.pools.len() {
+            if e.cfg.pools[i].id == pool { found = .Some(i) }
+        }
+        let .Some(at) = found else { fail damaged("the journal holds a reservation on unknown pool '$pool'") }
+        e.notes.retain({ n => n.id != hold })
+        let pid = num_of(v, "pid").to_u32()
+        e.core.redo(.Keep(ballast.core.Hold { id: hold, owner: str_of(v, "owner") ?? "", pool: at, bytes: num_of(v, "bytes"), ttl: num_of(v, "ttl"), renewed: num_of(v, "renewed") }))
+        e.notes.push(Note { id: hold, label: str_of(v, "label"), created: num_of(v, "created"), cgroup: str_of(v, "cgroup"), pid: if pid == 0 { .None } else { .Some(pid) }, ticks: num_of(v, "ticks"), inode: num_of(v, "inode") })
+    } else if kind == "drop" {
+        let hold = num_of(v, "id")
+        e.core.redo(.Drop(hold))
+        e.notes.retain({ n => n.id != hold })
+    } else {
+        fail damaged("unknown journal record '$kind'")
+    }
+}
+
+pub fn Engine.recover(mut e: Engine, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { StoreError } {
+    let records = Journal.read(path)?
+    let boot = ""
+    for r in records {
+        if r.starts_with("{\"t\":\"boot\"") {
+            let v = std.json.Value.parse(r) ?? fail damaged("a journal record is not JSON")
+            boot = str_of(v, "boot") ?? ""
+        }
+        replay(mut e, r)?
+    }
+    if boot.len() > 0 && boot != e.boot {
+        if e.procs.len() + e.notes.len() > 0 { e.recovered.push("dropped ${e.procs.len()} lease(s) and ${e.notes.len()} reservation(s) of a previous boot") }
+        e.core.jobs = []
+        e.core.holds = []
+        e.procs = []
+        e.notes = []
+    }
+    e.journal = Journal.create(path, snapshot(e)?)?
+    let stop: Vec<u64> = []
+    for p in e.procs {
+        let alive = if e.is_fake() {
+            true
+        } else {
+            (ballast.host.scope_state(p.scope) ?? ballast.host.ScopeState.Pinned) == ballast.host.ScopeState.Populated
+        }
+        if e.core.adopts(p.lease, alive) {
+            e.recovered.push("adopted ${p.wid}")
+        } else {
+            e.recovered.push("ended ${p.wid}")
+            stop.push(p.lease)
+        }
+    }
+    for lease in stop { e.begin_stop(lease, "recovered", "", "", "") }
+}
+
+priv fn has_word(text: str, word: str) -> bool {
+    for w in text.trim().split(" ") {
+        if w == word { return true }
+    }
+    false
+}
+
+priv fn delegate(group: str) needs { std.sys.Fs } fails { ballast.host.ProbeError } {
+    let base = "${ballast.host.CGROUP_ROOT}$group"
+    if has_word(ballast.host.slurp("$base/cgroup.subtree_control")?, "memory") { return }
+    if !has_word(ballast.host.slurp("$base/cgroup.controllers")?, "memory") {
+        fail ballast.host.ProbeError { detail: "the memory controller is not delegated to $group" }
+    }
+    ballast.host.put("$base/cgroup.subtree_control", "+memory")?
+}
+
+pub fn prepare_scopes(parent: str) -> str needs { std.sys.Fs } fails { ballast.host.ProbeError } {
+    let top = parent.clone()
+    if parent == "auto" {
+        let own = ballast.host.own_cgroup()?
+        let unit = own.clone()
+        if own.len() > 11 && own[own.len() - 11..] == "/supervisor" {
+            unit = own[..own.len() - 11].clone()
+        } else {
+            let leaf = "${ballast.host.CGROUP_ROOT}$own/supervisor"
+            if !(std.sys.Fs.exists(leaf) ?? false) {
+                try { std.sys.Fs.create_dir_mode(leaf, 493)? } catch { std.sys.IoError { .. } => fail ballast.host.ProbeError { detail: "this cgroup is not delegated: run under a unit with Delegate=yes" } }
+            }
+            ballast.host.put("$leaf/cgroup.procs", "0")?
+        }
+        delegate(unit)?
+        top = "$unit/workloads"
+    }
+    let dir = "${ballast.host.CGROUP_ROOT}$top"
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        try { std.sys.Fs.create_dir_mode(dir, 493)? } catch { std.sys.IoError { .. } => fail ballast.host.ProbeError { detail: "cannot create cgroup $top" } }
+    }
+    delegate(top)?
+    top
+}

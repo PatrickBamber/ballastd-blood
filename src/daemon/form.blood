@@ -1,0 +1,196 @@
+namespace ballast.daemon
+
+pub struct Form {
+    value: std.json.Value
+    issues: ballast.text.Json
+    failed: bool = false
+    seen: Vec<str> = []
+}
+
+pub fn Form.issue(mut f: Form, loc: str, message: str, kind: str) {
+    if !f.failed { f.issues.open_list() }
+    f.failed = true
+    f.issues.open()
+    f.issues.key("loc")
+    f.issues.raw(if loc.len() == 0 { "[\"body\"]" } else { "[\"body\",$loc]" })
+    f.issues.key("msg")
+    f.issues.text(message)
+    f.issues.key("type")
+    f.issues.text(kind)
+    f.issues.close()
+}
+
+pub fn Form.problem(move f: Form) -> Problem {
+    f.issues.close_list()
+    Problem { status: 422, code: "validation_error", message: "request validation failed", details: (move f.issues).done() }
+}
+
+pub fn Form.parse(body: [u8]) -> Form fails { Problem } {
+    let bare = Form { value: std.json.Value.Null, issues: ballast.text.Json.new() }
+    if body.len() == 0 {
+        bare.issue("", "Field required", "missing")
+        fail (move bare).problem()
+    }
+    let v = try {
+        std.json.decode_value_bytes(body, 16)?
+    } catch {
+        err => {
+            bare.issue("${err.offset()}", "JSON decode error", "json_invalid")
+            fail (move bare).problem()
+        },
+    }
+    if !v.is_object() {
+        bare.issue("", "Input should be a valid dictionary or object to extract fields from", "model_attributes_type")
+        fail (move bare).problem()
+    }
+    Form { value: v, issues: ballast.text.Json.new() }
+}
+
+priv fn quoted(key: str) -> str {
+    let j = ballast.text.Json.new()
+    j.text(key)
+    (move j).done()
+}
+
+priv fn find(mut f: Form, key: str) -> Option<std.json.Value> {
+    f.seen.push(key.clone())
+    if f.value.get_view(key) is .Some(v) {
+        if v.is_null() { .None } else { .Some(v.to_owned()) }
+    } else {
+        .None
+    }
+}
+
+priv fn missing(mut f: Form, key: str) {
+    if f.value.get_view(key) is .Some(_) {
+        f.issue(quoted(key), "Input should be a valid string", "string_type")
+    } else {
+        f.issue(quoted(key), "Field required", "missing")
+    }
+}
+
+pub fn Form.identifier(mut f: Form, key: str) -> Option<str> {
+    let .Some(v) = find(mut f, key) else { return .None }
+    let .Some(s) = v.as_str() else {
+        f.issue(quoted(key), "Input should be a valid string", "string_type")
+        return .None
+    }
+    if !ballast.text.is_identifier(s) {
+        f.issue(quoted(key), "String should match pattern '^[a-z0-9][a-z0-9._:-]{0,62}$$'", "string_pattern_mismatch")
+        return .None
+    }
+    .Some(s)
+}
+
+pub fn Form.need_identifier(mut f: Form, key: str) -> str {
+    let before = f.failed
+    let count = f.issues.bytes.len()
+    if f.identifier(key) is .Some(s) { return s }
+    if f.issues.bytes.len() == count || (!before && !f.failed) { missing(mut f, key) }
+    ""
+}
+
+pub fn Form.boolean(mut f: Form, key: str, fallback: bool) -> bool {
+    let .Some(v) = find(mut f, key) else { return fallback }
+    if v.as_bool() is .Some(b) { return b }
+    f.issue(quoted(key), "Input should be a valid boolean", "bool_type")
+    fallback
+}
+
+pub fn Form.text(mut f: Form, key: str, most: u64) -> Option<str> {
+    let .Some(v) = find(mut f, key) else { return .None }
+    let .Some(s) = v.as_str() else {
+        f.issue(quoted(key), "Input should be a valid string", "string_type")
+        return .None
+    }
+    let blank = s.trim().len() == 0
+    let control = false
+    for i in 0..s.len() {
+        if s.byte(i) < ' ' || s.byte(i) == 127 { control = true }
+    }
+    if blank || control || s.len() > most {
+        f.issue(quoted(key), "Value error, must be 1 to $most characters without control characters", "value_error")
+        return .None
+    }
+    .Some(s)
+}
+
+pub fn Form.count(mut f: Form, key: str) -> Option<u64> {
+    let .Some(v) = find(mut f, key) else { return .None }
+    let n = if v.is_number() { v.as_i64() } else { Option<i64>.None }
+    let .Some(got) = n else {
+        f.issue(quoted(key), "Input should be a valid integer", "int_type")
+        return .None
+    }
+    if got <= 0 {
+        f.issue(quoted(key), "Input should be greater than 0", "greater_than")
+        return .None
+    }
+    .Some(got.to_u64())
+}
+
+pub fn Form.seconds(mut f: Form, key: str, least: f64, most: f64) -> Option<f64> {
+    let .Some(v) = find(mut f, key) else { return .None }
+    let n = if v.is_number() { v.as_f64() } else { Option<f64>.None }
+    let .Some(got) = n else {
+        f.issue(quoted(key), "Input should be a valid number", "float_type")
+        return .None
+    }
+    if !(got >= least) {
+        f.issue(quoted(key), "Input should be greater than or equal to $least", "greater_than_equal")
+        return .None
+    }
+    if got > most {
+        f.issue(quoted(key), "Input should be less than or equal to $most", "less_than_equal")
+        return .None
+    }
+    .Some(got)
+}
+
+pub fn Form.timer(mut f: Form, key: str, fallback: u64) -> u64 {
+    let .Some(v) = find(mut f, key) else { return fallback }
+    if v.as_str() == .Some("never") { return 0 }
+    let at = "${quoted(key)},\"constrained-float\""
+    let n = if v.is_number() { v.as_f64() } else { Option<f64>.None }
+    if n is .Some(s) {
+        if s >= 0.001 && s <= 315360000.0 { return ballast.text.nanos(s) }
+        if s > 315360000.0 {
+            f.issue(at, "Input should be less than or equal to 315360000", "less_than_equal")
+        } else {
+            f.issue(at, "Input should be greater than or equal to 0.001", "greater_than_equal")
+        }
+    } else {
+        f.issue(at, "Input should be a valid number", "float_type")
+    }
+    f.issue("${quoted(key)},\"literal['never']\"", "Input should be 'never'", "literal_error")
+    fallback
+}
+
+pub fn Form.identifiers(mut f: Form, key: str) -> Option<Vec<str>> {
+    let .Some(v) = find(mut f, key) else { return .None }
+    if !v.is_array() {
+        f.issue(quoted(key), "Value error, must be a list", "value_error")
+        return .None
+    }
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        let s = if v.at_view(i) is .Some(x) { x.as_str() ?? "" } else { "" }
+        if !ballast.text.is_identifier(s) {
+            f.issue("${quoted(key)},$i", "String should match pattern '^[a-z0-9][a-z0-9._:-]{0,62}$$'", "string_pattern_mismatch")
+        }
+        out.push(s)
+    }
+    .Some(out)
+}
+
+pub fn Form.finish(move f: Form) fails { Problem } {
+    let extra: Vec<str> = []
+    if f.value is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let k = keys.get(i).clone()
+            if !f.seen.contains(k) { extra.push(k) }
+        }
+    }
+    for k in extra { f.issue(quoted(k), "Extra inputs are not permitted", "extra_forbidden") }
+    if f.failed { fail (move f).problem() }
+}

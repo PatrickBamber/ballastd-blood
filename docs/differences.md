@@ -1,0 +1,81 @@
+# Differences from the Python ballastd
+
+The reference is ballastd at tag `v0.6.3`. The core routes, their JSON and their status codes are the same, and the tests
+in `tests` put both daemons and both clients through the same steps.
+
+## Not here
+
+- Readiness probes, Docker workloads, metrics, the dashboard, history, Auto Optimise, `doctor`, `init`, `service` and `tray`.
+  A configuration that uses one of these is refused; it is not ignored.
+- Unix sockets, TLS and HTTP/2.
+- The MCP tools `doctor`, `plan_optimise`, `optimise` and the Auto Optimise settings, and MCP over HTTP.
+- `reserve --docker`. Give the cgroup of the container with `--cgroup`.
+- `link` pairing. In Python a link is mutual TLS between two daemons. Here `link connect HOST PORT --name NAME` only records the address
+  of a daemon that answers on `/health`, and `--link NAME` uses it. `invite`, `approve`, `accept`, `listen`, `pending`, `proposals`,
+  `introduce`, `revoke` and `share-back` exit with 2 and say why.
+
+## Different
+
+- **Bearer token.** Python can serve loopback without a token. This daemon does not start without `BALLASTD_MUTATE_TOKEN`.
+- **Address.** It binds 127.0.0.1 and refuses any other host. The clients send a token only to loopback or to a Tailscale IPv4 address.
+- **Queue.** Requests that wait for memory form one queue per shared pool, first come first served, at most `api.queue_limit` (64) long.
+  A longer queue is refused with 503 `queue_full`. Python has no queue at `v0.6.3`: each waiting request looks again by itself.
+  Later commits, which still call themselves 0.6.3, have one of their own (`orchestrator/queue.py`, with several orders to choose from). It was not a model for this one.
+- **Attribution.** A target is refused with 422, or held in full, whenever its memory may already be counted. Python does this only for the same pid, for cgroups inside
+  one another and for a process that is in the cgroup now. See [One memory, one reservation](#one-memory-one-reservation). A target is also measured at once and not at the next sweep.
+- **Store.** An append-only journal with a checksum on each record, not SQLite. A torn last record is dropped, any other damage stops the start.
+  Past 1 MiB, or twice its size after the last time, it is replaced by a snapshot. If that fails, the longer journal stays in use.
+- **Identifiers.** `lease-` and `rsv-` have a serial number and 16 random bits. Python uses 48 random bits. Neither is a secret.
+- **Commands.** Options come before COMMAND. A second plain argument starts COMMAND also without `--`.
+- **Endings.** Each of `endings` in `/status` also has `exit_code` and `signal`, both null unless `reason` is `exited`. A workload whose first process ended by itself with
+  exit code 0 has the `outcome` `completed`, which Python does not have. Another code, a signal or an unknown status is `failed`. The status is unknown for a workload
+  that was adopted after a restart, since only the parent of a process can read it.
+- **Releasing what has exited.** `DELETE /leases/{id}` by its owner answers 200 with `state` `exited`, `already_exited` true, `outcome`, `exit_code` and `signal` when the workload had
+  already ended by itself, as often as it is asked, and so does the MCP tool `release_lease`.
+  The answer comes as soon as the exit status is known. Memory that the workload left behind, such as a file in `/dev/shm`, stays charged until it is free. The daemon remembers the last 256 endings until it stops. After that, and for a lease that never was, the answer is 404 `unknown_lease`.
+- **`wait_s`.** A request that has stopped nobody when its `wait_s` is over is refused, even if the memory has come free since, and stops nobody later. Memory that is already being freed for it by then extends the wait
+  to at most `admission_timeout_s`; a request behind another in the queue gets no such extension.
+- **Memory of an exited workload.** When it could change who is stopped, a request waits up to 5 s for it before it stops anybody, but only as long as `admission_timeout_s` still covers
+  the longest `stop_grace_s` of the possible victims plus 2.5 s. With a shorter `admission_timeout_s` it stops them at once.
+- **SIGTERM and SIGINT** stop every workload, each within its `stop_grace_s`, then log `event=daemon.stop` and exit with 0. Reservations are kept. Python leaves
+  its workloads to the service manager and adopts those that still run; here that happens only after a crash. Give the unit a `TimeoutStopSec` above the longest `stop_grace_s` plus 5 s.
+- **`/ready`** calls the store `journal v1`. **405** names every method of a route in `allow`.
+
+## One memory, one reservation
+
+A reservation that names a cgroup or a process owes only what that target does not use yet. If two reservations, or a reservation and a workload, count the same
+memory, the daemon promises memory that is not there. A new target that may do so gets 422 `invalid_reservation`. One that comes to do so later is
+not measured: `usage_bytes` is null and `debt_bytes` is the whole reservation. The check runs on each request and on each sweep.
+
+| Other name for the same memory | Here | Python v0.6.3 |
+|---|---|---|
+| A thread id. `/proc/TID` works for each thread and shows the memory of the whole process | The process it belongs to (`Tgid`) is the target. The answer shows the pid of that process | Counted for each thread |
+| A process that shares its address space (`clone` with `CLONE_VM`) | One target, found with `kcmp`. Where the kernel has no `kcmp`, only one process can be a target, and none beside a workload | Counted twice |
+| A process that was in a cgroup and left it | A process and a cgroup are never both measured, see below | Counted twice |
+| A process that was in a workload and left it | The workload is measured, the process for its memory less the anonymous memory of all workloads, see below | Counted twice |
+| A process whose first thread has ended while others run | Not a target: the pid no longer has a start time that can be trusted | The pid is refused, a thread id is measured |
+| A pid that was given to another process | Not measured: the start time differs | The same |
+| A forked child | Measured. The kernel divides shared pages among the processes that map them (`Pss`) | The same |
+| `/proc/PID/task/TID`, `/a/../b`, `/a/`, `//a` | A pid is a number and a cgroup path must be canonical. Anything else is refused | The same |
+| A pid from another pid namespace | A pid is always read in the namespace of the daemon, where a process has one pid. A pid from inside a container names some other process or none | The same |
+| Shared memory and `tmpfs` | Never counted for a process, and charged to one cgroup | The same |
+
+**A process that moved.** Linux charges a page to the cgroup in which it was allocated and leaves it there when the process moves. Where a process is now therefore
+does not say where its memory is charged: 300 MiB allocated in `/a` show up in `/a` and in the process, wherever it goes. The same holds for a child that was forked in `/a`
+and never seen there. Only root can ask the kernel which cgroup a page belongs to (`/proc/kpagecgroup`). So the daemon does not guess: while one reservation names a cgroup,
+another that names a process is refused, and the other way round, even if the two have nothing in common. Name a cgroup in both; cgroups that are not inside one another never share a charge.
+
+**Workloads.** The same rule for workloads would make a process useless as a target as soon as anything runs, so there the daemon subtracts. A process is credited with
+its anonymous memory (`Pss_Anon`) less the whole `anon` counter of each workload scope, and never with less than nothing. The counter includes the cgroups below the scope.
+Of the pages that the process maps, those charged to a workload cannot be more than that counter, so what is left is surely charged elsewhere.
+
+Nothing is taken off for what the members of the workload map. Which cgroup a page is charged to, only root can ask (`/proc/kpagecgroup`), and members may map pages
+that are charged elsewhere, share pages among themselves, or share them with a process that left. A child that was forked in the workload and left shares its pages with
+the parent that stayed: they count for the workload and not for the child. The same holds for a process that left while the members who stay brought memory from
+elsewhere or share theirs, and for a process that shares its address space with a member of a cgroup below the scope.
+
+The price: beside a workload with much anonymous memory, a reserved process gets too little credit, down to none, even if the two have nothing in common. The reservation
+then owes more than it needs to, which errs towards less admission. GPU memory is not affected: NVML attributes it by pid. To measure a job exactly, run it in its own
+cgroup and name that cgroup.
+
+What remains: the counters of the kernel can lag by up to about 2 s, and they are read one after another. While memory is allocated or moves, a figure can be off until a later sweep.

@@ -1,0 +1,280 @@
+namespace ballast.daemon
+
+pub struct ConfigError { message: str }
+
+pub struct PoolConfig { id: str, kind: str, capacity: u64, floor: u64, device: Option<u32> }
+
+pub struct DomainConfig { id: str, kind: str, pool: u64 }
+
+pub struct Spec {
+    name: str
+    charge: Vec<u64>
+    declared: Vec<bool>
+    pool_charge: Vec<u64>
+    argv: Vec<str>
+    env: Vec<str>
+    cwd: str = ""
+    grace: u64
+    ttl: u64 = 0
+    idle: u64 = 0
+    group: Option<str> = .None
+    priority: i64 = 0
+    evictable: bool = true
+}
+
+pub struct Config {
+    state_dir: str
+    host: str = "127.0.0.1"
+    port: u16 = 7433
+    origins: Vec<str> = []
+    display_name: Option<str> = .None
+    driver: str = "process"
+    cgroup_parent: str = "/ballast"
+    sweep: u64 = 2000000000
+    reap: u64 = 5000000000
+    admission: u64 = 120000000000
+    cooldown: u64 = 60000000000
+    psi_guard: bool = true
+    queue_limit: u64 = 64
+    pools: Vec<PoolConfig> = []
+    domains: Vec<DomainConfig> = []
+    specs: Vec<Spec> = []
+}
+
+priv fn bad(message: str) -> ConfigError {
+    ConfigError { message: message.clone() }
+}
+
+priv fn known(v: toml.Value, at: str, names: [str]) fails { ConfigError } {
+    let toml.Value.Table { entries } = v else { fail bad("$at must be a table") }
+    for e in entries {
+        let found = false
+        for n in names {
+            if n == e.key { found = true }
+        }
+        if !found { fail bad("$at.${e.key}: this key is not supported") }
+    }
+}
+
+priv fn text_of(v: toml.Value, at: str, key: str) -> Option<str> fails { ConfigError } {
+    let .Some(found) = v.get(key) else { return .None }
+    match found {
+        .Str(s) => .Some(s.clone()),
+        _ => fail bad("$at.$key must be a string"),
+    }
+}
+
+priv fn need_text(v: toml.Value, at: str, key: str) -> str fails { ConfigError } {
+    let .Some(s) = text_of(v, at, key)? else { fail bad("$at.$key is required") }
+    s
+}
+
+priv fn name_of(v: toml.Value, at: str, key: str) -> str fails { ConfigError } {
+    let s = need_text(v, at, key)?
+    if !ballast.text.is_identifier(s) { fail bad("$at.$key: '$s' is not a valid identifier") }
+    s
+}
+
+priv fn bytes_of(v: toml.Value, at: str) -> u64 fails { ConfigError } {
+    match v {
+        .Int(n) => if n < 0 { fail bad("$at must not be negative") } else { n.to_u64() },
+        .Str(s) => ballast.text.parse_quantity(s) ?? fail bad("$at: byte quantities look like 16GiB"),
+        _ => fail bad("$at must be a byte count"),
+    }
+}
+
+priv fn seconds_of(v: toml.Value, at: str, key: str, fallback: u64) -> u64 fails { ConfigError } {
+    let .Some(found) = v.get(key) else { return fallback }
+    let s: f64 = match found {
+        .Int(n) => n.to_f64(),
+        .Float(x) => x,
+        _ => fail bad("$at.$key must be a number of seconds"),
+    }
+    if s < 0.001 || s > 315360000.0 { fail bad("$at.$key must be between 0.001 and 315360000 seconds") }
+    ballast.text.nanos(s)
+}
+
+priv fn table_of(v: toml.Value, key: str) -> toml.Value {
+    v.get_table(key) ?? toml.Value.Table([])
+}
+
+priv fn strings(v: toml.Value, at: str, key: str) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = []
+    let .Some(items) = v.get_array(key) else { return out }
+    for item in items {
+        match item {
+            .Str(s) => out.push(s.clone()),
+            _ => fail bad("$at.$key must hold strings"),
+        }
+    }
+    out
+}
+
+priv fn device_index(selector: str) -> u32 fails { ConfigError } {
+    if !selector.starts_with("nvidia:") { fail bad("device '$selector': only nvidia:<index> is supported") }
+    let tail = selector[7..].clone()
+    (std.num.parse_u64(tail) ?? fail bad("device '$selector': bad index")).to_u32()
+}
+
+priv fn read_pools(mut c: Config, topology: toml.Value) fails { ConfigError } {
+    let pools = topology.get_array("pools") ?? fail bad("topology.pools is required")
+    let hosts: u64 = 0
+    for p in pools {
+        known(p, "topology.pools", ["id", "kind", "capacity_bytes", "floor_bytes", "device"])?
+        let id = name_of(p, "topology.pools", "id")?
+        let kind = need_text(p, "topology.pools", "kind")?
+        if kind != "unified" && kind != "ram" && kind != "vram" { fail bad("pool '$id': unknown kind '$kind'") }
+        if kind != "vram" { hosts += 1 }
+        for other in c.pools {
+            if other.id == id { fail bad("pool ids must be unique") }
+        }
+        let capacity = bytes_of(p.get("capacity_bytes") ?? fail bad("pool '$id': capacity_bytes is required"), "pool '$id': capacity_bytes")?
+        let floor = bytes_of(p.get("floor_bytes") ?? fail bad("pool '$id': floor_bytes is required"), "pool '$id': floor_bytes")?
+        if floor >= capacity { fail bad("pool '$id': floor_bytes must be below capacity_bytes") }
+        let device: Option<u32> = if text_of(p, "topology.pools", "device")? is .Some(s) { .Some(device_index(s)?) } else { .None }
+        if kind == "vram" && device is .None { fail bad("vram pool '$id' must name its device") }
+        c.pools.push(PoolConfig { id, kind, capacity, floor, device })
+    }
+    if c.pools.len() == 0 { fail bad("topology.pools must not be empty") }
+    if hosts > 1 { fail bad("a host has at most one unified or ram pool") }
+}
+
+priv fn read_domains(mut c: Config, topology: toml.Value) fails { ConfigError } {
+    let domains = topology.get_array("domains") ?? fail bad("topology.domains is required")
+    for d in domains {
+        known(d, "topology.domains", ["id", "kind", "pool", "device"])?
+        let id = name_of(d, "topology.domains", "id")?
+        let kind = need_text(d, "topology.domains", "kind")?
+        let pool = need_text(d, "topology.domains", "pool")?
+        for other in c.domains {
+            if other.id == id { fail bad("domain ids must be unique") }
+        }
+        let found: Option<u64> = .None
+        for i in 0..c.pools.len() {
+            if c.pools[i].id == pool { found = .Some(i) }
+        }
+        let .Some(at) = found else { fail bad("domain '$id' maps to unknown pool '$pool'") }
+        let host_pool = c.pools[at].kind != "vram"
+        let fits = if kind == "host" { host_pool } else if kind == "device" { c.pools[at].kind != "ram" } else { false }
+        if !fits { fail bad("domain '$id' of kind '$kind' cannot map to pool '$pool'") }
+        c.domains.push(DomainConfig { id, kind, pool: at })
+    }
+    if c.domains.len() == 0 { fail bad("topology.domains must not be empty") }
+}
+
+priv fn read_spec(c: Config, w: toml.Value, policies: toml.Value) -> Spec fails { ConfigError } {
+    known(w, "workloads", ["name", "description", "driver", "launch", "charges", "startup_timeout_s", "stop_grace_s", "ttl_s", "idle_ttl_s", "depends_on", "placement_group"])?
+    let name = name_of(w, "workloads", "name")?
+    let at = "workload '$name'"
+    if (text_of(w, at, "driver")? ?? "process") != "process" { fail bad("$at: only the process driver is supported") }
+    let launch = table_of(w, "launch")
+    known(launch, "$at.launch", ["argv", "env", "cwd"])?
+    let argv = strings(launch, "$at.launch", "argv")?
+    if argv.len() == 0 { fail bad("$at.launch.argv must not be empty") }
+    let env: Vec<str> = []
+    if table_of(launch, "env") is .Table(entries) {
+        for e in entries {
+            match e.value {
+                .Str(s) => env.push("${e.key}=$s"),
+                _ => fail bad("$at.launch.env.${e.key} must be a string"),
+            }
+        }
+    }
+    let cwd = text_of(launch, "$at.launch", "cwd")? ?? ""
+    if cwd.len() > 0 && !cwd.starts_with("/") { fail bad("$at.launch.cwd must be an absolute path") }
+    let charge: Vec<u64> = []
+    let declared: Vec<bool> = []
+    let pool_charge: Vec<u64> = []
+    for _ in c.domains {
+        charge.push(0)
+        declared.push(false)
+    }
+    for _ in c.pools { pool_charge.push(0) }
+    let any = false
+    if table_of(w, "charges") is .Table(entries) {
+        for e in entries {
+            let hit = false
+            for i in 0..c.domains.len() {
+                if c.domains[i].id == e.key {
+                    let n = bytes_of(e.value, "$at.charges.${e.key}")?
+                    if n > 1152921504606846976 { fail bad("$at.charges.${e.key} is out of range") }
+                    charge[i] = n
+                    declared[i] = true
+                    pool_charge[c.domains[i].pool] += n
+                    hit = true
+                    any = true
+                }
+            }
+            if !hit { fail bad("$at.charges names unknown domain '${e.key}'") }
+        }
+    }
+    if !any { fail bad("$at.charges must not be empty") }
+    let policy = table_of(policies, name)
+    known(policy, "policies.$name", ["priority", "evictable", "reclaim_idle", "idle_after_s", "recent_uses", "recent_within_s"])?
+    Spec {
+        name
+        charge
+        declared
+        pool_charge
+        argv
+        env
+        cwd
+        grace: seconds_of(w, at, "stop_grace_s", 30000000000)?
+        ttl: seconds_of(w, at, "ttl_s", 0)?
+        idle: seconds_of(w, at, "idle_ttl_s", 0)?
+        group: text_of(w, at, "placement_group")?
+        priority: policy.get_int("priority") ?? 0
+        evictable: policy.get_bool("evictable") ?? true
+    }
+}
+
+pub fn parse_config(text: str) -> Config fails { ConfigError } {
+    let root = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, msg, .. } => fail bad("line $line, column $col: $msg"),
+    }
+    known(root, "config", ["state_dir", "api", "daemon", "auto_optimise", "topology", "workloads", "policies"])?
+    let api = table_of(root, "api")
+    known(api, "api", ["host", "port", "allowed_origins", "links", "links_dir", "queue_limit"])?
+    let daemon = table_of(root, "daemon")
+    known(daemon, "daemon", ["display_name", "driver", "cgroup_parent", "sweep_interval_s", "reap_interval_s", "admission_timeout_s", "eviction_cooldown_s", "idle_after_s", "optimise_policy", "psi_guard"])?
+    let port = api.get_int("port") ?? 7433
+    if port < 1 || port > 65535 { fail bad("api.port must be 1 to 65535") }
+    let limit = api.get_int("queue_limit") ?? 64
+    if limit < 0 || limit > 4096 { fail bad("api.queue_limit must be 0 to 4096") }
+    let driver = text_of(daemon, "daemon", "driver")? ?? "process"
+    if driver != "process" && driver != "fake" { fail bad("daemon.driver: only process and fake are supported") }
+    let parent = text_of(daemon, "daemon", "cgroup_parent")? ?? "/ballast"
+    if parent != "auto" && (!parent.starts_with("/") || parent.contains("..")) { fail bad("daemon.cgroup_parent must be auto or an absolute cgroup path") }
+    let c = Config {
+        state_dir: need_text(root, "config", "state_dir")?
+        host: text_of(api, "api", "host")? ?? "127.0.0.1"
+        port: port.to_u16()
+        origins: strings(api, "api", "allowed_origins")?
+        display_name: text_of(daemon, "daemon", "display_name")?
+        driver
+        cgroup_parent: parent
+        sweep: seconds_of(daemon, "daemon", "sweep_interval_s", 2000000000)?
+        reap: seconds_of(daemon, "daemon", "reap_interval_s", 5000000000)?
+        admission: seconds_of(daemon, "daemon", "admission_timeout_s", 120000000000)?
+        cooldown: if (daemon.get_float("eviction_cooldown_s") ?? 1.0) == 0.0 || (daemon.get_int("eviction_cooldown_s") ?? 1) == 0 { 0 } else { seconds_of(daemon, "daemon", "eviction_cooldown_s", 60000000000)? }
+        psi_guard: daemon.get_bool("psi_guard") ?? true
+        queue_limit: limit.to_u64()
+    }
+    let topology = table_of(root, "topology")
+    known(topology, "topology", ["pools", "domains"])?
+    read_pools(mut c, topology)?
+    read_domains(mut c, topology)?
+    let policies = table_of(root, "policies")
+    if root.get_array("workloads") is .Some(items) {
+        for w in items {
+            let spec = read_spec(c, w, policies)?
+            for other in c.specs {
+                if other.name == spec.name { fail bad("workload names must be unique") }
+            }
+            c.specs.push(spec)
+        }
+    }
+    c
+}

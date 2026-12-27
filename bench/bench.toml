@@ -1,0 +1,42 @@
+state_dir = "state"
+
+[api]
+host = "127.0.0.1"
+port = 18092
+links = false
+
+[daemon]
+driver = "process"
+cgroup_parent = "auto"
+sweep_interval_s = 2.0
+reap_interval_s = 5.0
+
+[[topology.pools]]
+id = "unified"
+kind = "unified"
+capacity_bytes = 130593984512
+floor_bytes = 2147483648
+
+[[topology.domains]]
+id = "host"
+kind = "host"
+pool = "unified"
+
+[[topology.domains]]
+id = "gpu0"
+kind = "device"
+pool = "unified"
+
+[[workloads]]
+name = "tiny"
+charges = { host = "64MiB" }
+startup_timeout_s = 10.0
+stop_grace_s = 5.0
+[workloads.launch]
+argv = ["/usr/bin/sleep", "3600"]
+
+[[workloads]]
+name = "huge"
+charges = { host = "100GiB" }
+[workloads.launch]
+argv = ["/usr/bin/sleep", "3600"]

@@ -1,0 +1,348 @@
+namespace ballast.mcp
+
+const MAX_LINE: u64 = 1048576
+const MAX_PENDING: u64 = 64
+
+struct Pending { token: u64, exchange: ballast.client.Exchange, id: str, tool: str, batch: u64 }
+
+struct Batch { key: u64, left: u64, out: Vec<str>, list: bool }
+
+struct Session {
+    endpoint: ballast.client.Endpoint
+    pending: Vec<Pending> = []
+    batches: Vec<Batch> = []
+    next: u64 = 2
+}
+
+priv fn error_text(id: str, code: i64, message: str, data: Option<str>) -> str {
+    let more = if data is .Some(d) { ",\"data\":$d" } else { "" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${ballast.client.quote(message)}$more}}"
+}
+
+priv fn result_text(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+priv fn tool_text(id: str, data: std.json.Value, failed: bool) -> str {
+    let text = ballast.client.dump(data, false)
+    result_text(id, "{\"content\":[{\"type\":\"text\",\"text\":${ballast.client.quote(text)}}],\"structuredContent\":${data.encode()},\"isError\":$failed}")
+}
+
+priv fn failure_text(id: str, code: str, message: str, details: str) -> str {
+    let more = if details.len() > 0 { ",\"details\":$details" } else { "" }
+    let text = "{\"error\":{\"code\":${ballast.client.quote(code)},\"message\":${ballast.client.quote(message)}$more}}"
+    tool_text(id, std.json.Value.parse(text) ?? std.json.Value.Null, true)
+}
+
+priv fn trouble_text(id: str, tool: str, t: ballast.client.Trouble) -> str {
+    let details = if t.details is .Some(d) { d.encode() } else { "" }
+    if t.code == "validation_error" {
+        return failure_text(id, t.code, "invalid arguments for $tool", std.text.replace(std.text.replace(details, "\"loc\":[\"body\",", "\"loc\":["), "\"loc\":[\"body\"]", "\"loc\":[]"))
+    }
+    failure_text(id, t.code, t.message, details)
+}
+
+pub struct Call { method: str, path: str, body: Option<str>, extra: f64 = 0.0 }
+
+struct BadArguments { details: str }
+
+priv fn issue(loc: str, message: str, kind: str) -> str {
+    let at = if loc.len() > 0 { ballast.client.quote(loc) } else { "" }
+    "{\"loc\":[$at],\"msg\":${ballast.client.quote(message)},\"type\":\"$kind\"}"
+}
+
+priv fn need_id(a: std.json.Value, key: str, mut bad: Vec<str>) -> str {
+    let v = ballast.client.member(a, key)
+    if a.get_view(key) is .None {
+        bad.push(issue(key, "Field required", "missing"))
+        return ""
+    }
+    let .Some(s) = v.as_str() else {
+        bad.push(issue(key, "Input should be a valid string", "string_type"))
+        return ""
+    }
+    if !ballast.text.is_identifier(s) { bad.push(issue(key, "String should match pattern '^[a-z0-9][a-z0-9._:-]{0,62}$$'", "string_pattern_mismatch")) }
+    s
+}
+
+priv fn only(a: std.json.Value, allowed: Vec<str>, mut bad: Vec<str>) {
+    for k in ballast.client.keys_of(a) {
+        if !allowed.contains(k) { bad.push(issue(k, "Extra inputs are not permitted", "extra_forbidden")) }
+    }
+}
+
+priv fn rest(a: std.json.Value, except: str) -> str {
+    let out: Vec<str> = []
+    for k in ballast.client.keys_of(a) {
+        let v = ballast.client.member(a, k)
+        if k != except && !v.is_null() { out.push("${ballast.client.quote(k)}:${v.encode()}") }
+    }
+    "{${ballast.client.joined(out, ",")}}"
+}
+
+pub fn plan_call(name: str, a: std.json.Value) -> Option<Call> fails { BadArguments } {
+    let bad: Vec<str> = []
+    let c = Call { method: "POST", path: "", body: .None }
+    if name == "get_status" || name == "list_reservations" {
+        only(a, [], mut bad)
+        c.method = "GET"
+        c.path = if name == "get_status" { "/status" } else { "/reservations" }
+    } else if name == "plan_workload" {
+        let _ = need_id(a, "workload", mut bad)
+        only(a, ["workload"], mut bad)
+        c.path = "/plan"
+        c.body = .Some(rest(a, ""))
+    } else if name == "acquire_lease" {
+        c.path = "/leases"
+        c.body = .Some(rest(a, ""))
+        c.extra = 150.0
+    } else if name == "reserve_memory" {
+        c.path = "/reservations"
+        c.body = .Some(rest(a, ""))
+        c.extra = 60.0
+    } else if name == "drain" {
+        only(a, ["close"], mut bad)
+        c.path = "/drain"
+        c.body = .Some(rest(a, ""))
+        c.extra = 60.0
+    } else if name == "release_lease" {
+        let id = need_id(a, "lease_id", mut bad)
+        let _ = need_id(a, "owner", mut bad)
+        only(a, ["lease_id", "owner"], mut bad)
+        c.method = "DELETE"
+        c.path = "/leases/$id"
+        c.body = .Some(rest(a, "lease_id"))
+        c.extra = 60.0
+    } else if name == "renew_reservation" || name == "release_reservation" {
+        let id = need_id(a, "reservation_id", mut bad)
+        let _ = need_id(a, "owner", mut bad)
+        c.path = "/reservations/$id"
+        c.body = .Some(rest(a, "reservation_id"))
+        if name == "renew_reservation" {
+            only(a, ["reservation_id", "owner", "ttl_s"], mut bad)
+            c.path.push("/renew")
+        } else {
+            only(a, ["reservation_id", "owner"], mut bad)
+            c.method = "DELETE"
+        }
+    } else {
+        return .None
+    }
+    if bad.len() > 0 { fail BadArguments { details: "[${ballast.client.joined(bad, ",")}]" } }
+    .Some(c)
+}
+
+priv fn initialize(params: std.json.Value) -> str {
+    let asked = ballast.client.member(params, "protocolVersion").as_str() ?? ""
+    let known: Vec<str> = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+    let version = if known.contains(asked) { asked } else { "2025-11-25" }
+    "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"ballastd\",\"title\":\"ballastd\",\"version\":\"${ballast.daemon.VERSION}\"},\"instructions\":\"ballastd coordinates memory-heavy local AI workloads. Call plan_workload before acquire_lease, and always release_lease when finished. For work ballastd does not launch, reserve_memory and always release_reservation.\"}"
+}
+
+priv fn tool_call(mut s: Session, id: str, params: std.json.Value, batch: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    let extra: Vec<str> = []
+    only(params, ["name", "arguments", "_meta"], mut extra)
+    let arguments = ballast.client.member(params, "arguments")
+    if arguments.is_null() { arguments = std.json.Value.parse("{}") ?? std.json.Value.Null }
+    let name = ballast.client.member(params, "name").as_str() ?? ""
+    if extra.len() > 0 || name.len() == 0 || !arguments.is_object() {
+        return .Some(error_text(id, -32602, "Invalid params", .Some("{\"detail\":\"expected {name: string, arguments?: object}\"}")))
+    }
+    let planned: Option<Call> = try {
+        plan_call(name, arguments)?
+    } catch {
+        BadArguments { details } => return .Some(failure_text(id, "validation_error", "invalid arguments for $name", details)),
+    }
+    let .Some(c) = planned else { return .Some(error_text(id, -32602, "Unknown tool: $name", .Some("{\"tool\":${ballast.client.quote(name)}}"))) }
+    if s.pending.len() >= MAX_PENDING { return .Some(failure_text(id, "too_many_calls", "too many tool calls are waiting for an answer", "")) }
+    try {
+        let x = ballast.client.start(s.endpoint, c.method, c.path, c.body, s.endpoint.timeout + c.extra)?
+        s.pending.push(Pending { token: s.next, exchange: x, id: id.clone(), tool: name, batch })
+        s.next += 1
+        .None
+    } catch {
+        ballast.client.Trouble { .. } => .Some(failure_text(id, "daemon_unreachable", "cannot reach ballastd at http://${s.endpoint.host}", "")),
+    }
+}
+
+priv fn is_client_answer(m: std.json.Value) -> bool {
+    let keys = ballast.client.keys_of(m)
+    let odd: Vec<str> = []
+    only(m, ["jsonrpc", "id", "result", "error"], mut odd)
+    odd.len() == 0 && keys.contains("id") && keys.contains("result") != keys.contains("error") && ballast.client.member(m, "jsonrpc").as_str() == .Some("2.0")
+}
+
+priv fn handle(mut s: Session, m: std.json.Value, batch: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    if !m.is_object() { return .Some(error_text("null", -32600, "Invalid Request", .None)) }
+    if is_client_answer(m) { return .None }
+    let asks = m.get_view("id") is .Some(_)
+    let given = ballast.client.member(m, "id")
+    let id = "null"
+    if asks {
+        if !(given.is_str() || given.as_i64() is .Some(_)) { return .Some(error_text("null", -32600, "Invalid Request", .Some("{\"detail\":\"invalid id\"}"))) }
+        id = given.encode()
+    }
+    let method = ballast.client.member(m, "method")
+    if ballast.client.member(m, "jsonrpc").as_str() != .Some("2.0") || !method.is_str() { return .Some(error_text(id, -32600, "Invalid Request", .None)) }
+    if !asks { return .None }
+    let odd: Vec<str> = []
+    only(m, ["jsonrpc", "id", "method", "params"], mut odd)
+    let params = ballast.client.member(m, "params")
+    if params.is_null() { params = std.json.Value.parse("{}") ?? std.json.Value.Null }
+    if odd.len() > 0 || !params.is_object() { return .Some(error_text(id, -32600, "Invalid Request", .None)) }
+    let verb = method.as_str() ?? ""
+    if verb == "initialize" { return .Some(result_text(id, initialize(params))) }
+    if verb == "ping" { return .Some(result_text(id, "{}")) }
+    if verb == "tools/list" { return .Some(result_text(id, "{\"tools\":$TOOLS}")) }
+    if verb == "tools/call" { return tool_call(mut s, id, params, batch) }
+    .Some(error_text(id, -32601, "Method not found", .Some("{\"method\":${ballast.client.quote(verb)}}")))
+}
+
+priv fn settle(mut s: Session, key: u64, reply: Option<str>) needs { std.sys.Stdio } {
+    for i in 0..s.batches.len() {
+        if s.batches[i].key != key { continue }
+        if reply is .Some(r) { s.batches[i].out.push(r.clone()) }
+        if s.batches[i].left > 0 { s.batches[i].left -= 1 }
+        if s.batches[i].left == 0 {
+            if s.batches[i].out.len() > 0 {
+                let text = ballast.client.joined(s.batches[i].out, ",")
+                ballast.client.print_line(if s.batches[i].list { "[$text]" } else { text })
+            }
+            s.batches.retain({ b => b.key != key })
+        }
+        return
+    }
+}
+
+priv fn take_line(mut s: Session, line: [u8], mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+    let blank = true
+    for b in line {
+        if b > ' ' { blank = false }
+    }
+    if blank { return }
+    let m = try {
+        std.json.decode_value_bytes(line, 32)?
+    } catch {
+        err => {
+            ballast.client.print_line(error_text("null", -32700, "Parse error", .Some("{\"detail\":${ballast.client.quote(err.format())}}")))
+            return
+        },
+    }
+    if m.is_array() && m.len() == 0 {
+        ballast.client.print_line(error_text("null", -32600, "Invalid Request", .Some("{\"detail\":\"empty batch\"}")))
+        return
+    }
+    let list = m.is_array()
+    let parts = ballast.client.entries(m)
+    if !list { parts.push(m) }
+    let key = s.next
+    s.next += 1
+    s.batches.push(Batch { key, left: parts.len(), out: [], list })
+    for p in parts {
+        let before = s.pending.len()
+        let reply = handle(mut s, p, key)
+        if s.pending.len() > before {
+            let at = s.pending.len() - 1
+            let interest = std.sys.Interest.of(.Readable).with(.Writable)
+            std.sys.Poll.register(mut poll, s.pending[at].exchange.fd, std.sys.Token { raw: s.pending[at].token }, interest) ?? ()
+        } else {
+            settle(mut s, key, reply)
+        }
+    }
+}
+
+priv fn move_on(mut s: Session, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+    let i: u64 = 0
+    while i < s.pending.len() {
+        let id = s.pending[i].id.clone()
+        let tool = s.pending[i].tool.clone()
+        let reply: Option<str> = try {
+            if s.pending[i].exchange.advance()? is .Some(a) {
+                if a.status < 200 || a.status > 299 { fail ballast.client.refusal(a) }
+                if tool == "list_reservations" {
+                    .Some(tool_text(id, std.json.Value.parse("{\"reservations\":${a.value.encode()}}") ?? std.json.Value.Null, false))
+                } else if a.value.is_object() {
+                    .Some(tool_text(id, a.value, false))
+                } else {
+                    .Some(failure_text(id, "bad_response", "daemon returned a non-object response", ""))
+                }
+            } else {
+                .None
+            }
+        } catch {
+            t => .Some(trouble_text(id, tool, t)),
+        }
+        if reply is .None {
+            if !s.pending[i].exchange.writes() {
+                std.sys.Poll.modify(mut poll, s.pending[i].exchange.fd, std.sys.Token { raw: s.pending[i].token }, std.sys.Interest.of(.Readable)) ?? ()
+            }
+            i += 1
+            continue
+        }
+        let batch = s.pending[i].batch
+        let token = s.pending[i].token
+        std.sys.Poll.deregister(mut poll, s.pending[i].exchange.fd) ?? ()
+        s.pending[i].exchange.close()
+        s.pending.retain({ p => p.token != token })
+        settle(mut s, batch, reply)
+    }
+}
+
+pub fn serve(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { ballast.client.Trouble } {
+    let a = ballast.client.parse_args(args, 1, ["--url", "--uds", "--link", "--token", "--timeout", "--transport"], [], 0)?
+    if (a.get("--transport") ?? "stdio") != "stdio" { fail ballast.client.unsupported("only the stdio transport is supported") }
+    std.sys.Process.ignore_sigpipe()
+    let s = Session { endpoint: ballast.client.connection(a, true)? }
+    let poll = std.sys.Poll.open() ?? fail ballast.client.invalid("cannot wait for input")
+    let watched = try {
+        std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    let ended = false
+    let ready: Vec<std.sys.PollEvent> = []
+    while !ended || s.pending.len() > 0 || inbox.len() > 0 {
+        let input = !ended && !watched
+        if ended && s.pending.len() == 0 && inbox.len() > 0 { inbox.push_byte('\n') }
+        if !input && !(ended && s.pending.len() == 0) {
+            let now = std.sys.Clock.now()
+            let until: Option<u64> = .None
+            for p in s.pending {
+                let left = if p.exchange.deadline > now { p.exchange.deadline - now } else { 0 }
+                until = .Some(if until is .Some(u) && u < left { u } else { left })
+            }
+            let _ = std.sys.Poll.wait(mut poll, mut ready, until) ?? 0
+            for ev in ready {
+                if ev.token.raw == 1 { input = true }
+            }
+        }
+        if input && !ended {
+            let n = std.sys.Stdio.read_in_max(mut inbox, 65536) ?? 0
+            if n == 0 {
+                ended = true
+                if watched { std.sys.Poll.deregister(mut poll, 0) ?? () }
+            }
+        }
+        loop {
+            let cut: Option<u64> = .None
+            let k: u64 = 0
+            while k < inbox.len() && cut is .None {
+                if inbox.byte(k) == '\n' { cut = .Some(k) }
+                k += 1
+            }
+            let .Some(at) = cut else { break }
+            let line = inbox.view_range(0, at).to_vec()
+            inbox.consume(at + 1)
+            take_line(mut s, line, mut poll)
+        }
+        if inbox.len() > MAX_LINE {
+            ballast.client.print_line(error_text("null", -32700, "Parse error", .Some("{\"detail\":\"the message is too long\"}")))
+            return 1
+        }
+        move_on(mut s, mut poll)
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    0
+}

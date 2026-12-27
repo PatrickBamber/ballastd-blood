@@ -1,0 +1,255 @@
+namespace ballast.daemon
+
+pub struct Routed {
+    reply: Option<Reply>
+    allow: str = ""
+}
+
+priv fn now_reply(r: Reply) -> Routed {
+    Routed { reply: .Some(Reply { status: r.status, body: r.body.clone(), retry: r.retry }) }
+}
+
+priv fn acquire(mut e: Engine, body: [u8], conn: u64) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } fails { Problem } {
+    let f = Form.parse(body)?
+    let workload = f.need_identifier("workload")
+    let owner = f.need_identifier("owner")
+    let ttl = f.timer("ttl_s", NO_TIMER)
+    let idle = f.timer("idle_ttl_s", NO_TIMER)
+    let _ = f.identifier("placement_group")
+    let approved = f.identifiers("approved_victims")
+    (move f).finish()?
+    for i in 0..e.cfg.specs.len() {
+        if e.cfg.specs[i].name == workload {
+            return e.ask(Want {
+                conn
+                is_lease: true
+                owner
+                need: e.cfg.specs[i].pool_charge.clone()
+                spec: i
+                ttl: if ttl == NO_TIMER { e.cfg.specs[i].ttl } else { ttl }
+                idle: if idle == NO_TIMER { e.cfg.specs[i].idle } else { idle }
+                approved
+                since: std.sys.Clock.now()
+            })
+        }
+    }
+    fail problem(404, "unknown_spec", "no workload spec named '$workload'")
+}
+
+const NO_TIMER: u64 = 18446744073709551615
+
+priv fn target_of(mut f: Form, boot: str) -> (Option<str>, Option<u32>, Option<str>) {
+    let cgroup = f.text("cgroup", 4096)
+    if cgroup is .Some(g) && !ballast.host.is_scope_path(g) {
+        f.issue("\"cgroup\"", "Value error, cgroup_path must be an absolute, canonical, non-root path without trailing '/'", "value_error")
+    }
+    let pid = f.count("pid")
+    if pid is .Some(p) && p > 4194304 { f.issue("\"pid\"", "Input should be less than or equal to 4194304", "less_than_equal") }
+    let named = f.text("boot_id", 64)
+    let foreign: Option<str> = if named is .Some(b) && b != boot { .Some(b.clone()) } else { .None }
+    (cgroup, if pid is .Some(p) { .Some(p.to_u32()) } else { .None }, foreign)
+}
+
+priv fn reserve(mut e: Engine, body: [u8], conn: u64) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } fails { Problem } {
+    let f = Form.parse(body)?
+    let bytes = f.count("bytes")
+    let size = f.text("size", 32)
+    let pool = f.identifier("pool")
+    let owner = f.need_identifier("owner")
+    let ttl = f.seconds("ttl_s", 0.001, 86400.0) ?? 300.0
+    let label = f.text("label", 200)
+    let evict = f.boolean("evict", true)
+    let target = target_of(mut f, e.boot)
+    let wait = f.seconds("wait_s", 0.0, 60.0) ?? 0.0
+    let amount = bytes ?? 0
+    if !f.failed {
+        if target.0 is .Some(_) && target.1 is .Some(_) { f.issue("", "Value error, give at most one of `cgroup` and `pid`", "value_error") }
+        if (bytes is .Some(_)) == (size is .Some(_)) {
+            f.issue("", "Value error, give exactly one of `bytes` (integer) or `size` (e.g. \"12GiB\")", "value_error")
+        } else if size is .Some(s) {
+            if ballast.text.parse_quantity(s) is .Some(n) && n > 0 {
+                amount = n
+            } else {
+                f.issue("", "Value error, byte quantity strings must be '<integer><unit>' with unit B|KiB|MiB|GiB|TiB|PiB and no whitespace, got '$s'", "value_error")
+            }
+        }
+    }
+    (move f).finish()?
+    if target.2 is .Some(_) { fail problem(422, "invalid_reservation", "the cgroup or process belongs to another boot or host") }
+    let at: u64 = 0
+    if pool is .Some(name) {
+        let found = false
+        for i in 0..e.cfg.pools.len() {
+            if e.cfg.pools[i].id == name {
+                at = i
+                found = true
+            }
+        }
+        if !found { fail problem(404, "unknown_pool", name) }
+    } else if e.cfg.pools.len() > 1 {
+        fail problem(422, "invalid_reservation", "this host has several pools: name one")
+    }
+    let need: Vec<u64> = []
+    for i in 0..e.cfg.pools.len() { need.push(if i == at { amount } else { 0 }) }
+    let now = std.sys.Clock.now()
+    e.ask(Want {
+        conn
+        is_lease: false
+        owner
+        need
+        ttl: ballast.text.nanos(ttl)
+        pool: at
+        bytes: amount
+        label
+        cgroup: target.0
+        pid: target.1
+        evict
+        since: now
+        patience: now + ballast.text.nanos(wait)
+    })
+}
+
+priv fn renew_hold_of(mut e: Engine, id: str, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let f = Form.parse(body)?
+    let owner = f.need_identifier("owner")
+    let ttl = f.seconds("ttl_s", 0.001, 86400.0)
+    (move f).finish()?
+    e.renew_hold(id, owner, if ttl is .Some(s) { .Some(ballast.text.nanos(s)) } else { .None })?
+}
+
+priv fn attribute(mut e: Engine, id: str, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } fails { Problem } {
+    let f = Form.parse(body)?
+    let owner = f.need_identifier("owner")
+    let target = target_of(mut f, e.boot)
+    if !f.failed && (target.0 is .Some(_)) == (target.1 is .Some(_)) { f.issue("", "Value error, give exactly one of `cgroup` and `pid`", "value_error") }
+    (move f).finish()?
+    if target.2 is .Some(_) { fail problem(422, "invalid_reservation", "the cgroup or process belongs to another boot or host") }
+    e.attribute_hold(id, owner, target.0, target.1)?
+}
+
+priv fn owner_only(body: [u8]) -> str fails { Problem } {
+    let f = Form.parse(body)?
+    let owner = f.need_identifier("owner")
+    (move f).finish()?
+    owner
+}
+
+priv fn release(mut e: Engine, id: str, body: [u8], conn: u64) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let f = Form.parse(body)?
+    let owner = f.need_identifier("owner")
+    let wait = f.boolean("wait", true)
+    (move f).finish()?
+    e.release_lease(id, owner, wait, conn)?
+}
+
+priv fn drain(mut e: Engine, body: [u8], conn: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let close = false
+    let approved: Option<Vec<str>> = .None
+    let pid: Option<u64> = .None
+    if body.len() > 0 {
+        let f = Form.parse(body)?
+        close = f.boolean("close", false)
+        pid = f.count("expected_pid")
+        approved = f.identifiers("approved")
+        (move f).finish()?
+    }
+    if pid is .Some(p) && p != std.sys.Process.pid().to_u64() { fail problem(409, "another_daemon", "this daemon has another process ID") }
+    e.drain(conn, close, approved)?
+}
+
+priv fn plan(mut e: Engine, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } fails { Problem } {
+    let f = Form.parse(body)?
+    let workload = f.need_identifier("workload")
+    (move f).finish()?
+    for i in 0..e.cfg.specs.len() {
+        if e.cfg.specs[i].name == workload { return e.plan_reply(i) }
+    }
+    fail problem(404, "unknown_spec", "no workload spec named '$workload'")
+}
+
+priv fn health(query: str) -> Reply needs { std.sys.Process } {
+    let more = ""
+    for part in query.split("&") {
+        if part.starts_with("pid=") {
+            let tail = part[4..].clone()
+            let same = (std.num.parse_u64(tail) ?? 0) == std.sys.Process.pid().to_u64()
+            more = ",\"pid_matches\":$same"
+        }
+    }
+    Reply { status: 200, body: "{\"status\":\"ok\",\"version\":\"$VERSION\"$more}" }
+}
+
+priv fn allowed_methods(parts: Vec<str>) -> str {
+    let n = parts.len()
+    let first = parts[0].clone()
+    if n == 1 {
+        if first == "health" || first == "ready" || first == "status" {
+            "GET"
+        } else if first == "leases" || first == "reservations" {
+            "GET, POST"
+        } else if first == "drain" || first == "plan" {
+            "POST"
+        } else {
+            ""
+        }
+    } else if first != "leases" && first != "reservations" {
+        ""
+    } else if n == 2 {
+        "DELETE"
+    } else if n == 3 && (parts[2] == "renew" || (first == "reservations" && parts[2] == "attribution")) {
+        "POST"
+    } else {
+        ""
+    }
+}
+
+priv fn same_origin(e: Engine, r: Request, origin: str) -> bool {
+    origin == "http://${r.host}" || e.cfg.origins.contains(origin)
+}
+
+pub fn authorize(e: Engine, tokens: Tokens, r: Request) -> bool fails { Problem } {
+    if r.path == "/health" { return false }
+    let .Some(token) = r.token else { fail problem(401, "unauthorized", "missing bearer token") }
+    let scope = tokens.scope_of(token)
+    if scope == Scope.Nobody { fail problem(401, "unauthorized", "invalid bearer token") }
+    let reads = r.method == "GET" || r.method == "HEAD" || r.path == "/plan"
+    if r.origin is .Some(origin) && r.method != "GET" && !same_origin(e, r, origin) {
+        fail problem(403, "forbidden", "origin not allowed: this page was not loaded from the daemon's own address")
+    }
+    if !reads && scope != Scope.Mutate {
+        fail problem(403, "forbidden", "this endpoint requires the 'mutate' scope: this token is read-only. Use a control token (mutate scope) instead")
+    }
+    true
+}
+
+pub fn route(mut e: Engine, r: Request, body: [u8], conn: u64) -> Routed needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } fails { Problem } {
+    let parts = r.path[1..].clone().split("/")
+    let allow = allowed_methods(parts)
+    if allow.len() == 0 { fail problem(404, "not_found", "Not Found") }
+    if !allow.split(", ").contains(r.method) {
+        return Routed { reply: .Some(problem(405, "method_not_allowed", "Method Not Allowed").reply()), allow }
+    }
+    let now = std.sys.Clock.now()
+    let first = parts[0].clone()
+    let post = r.method == "POST"
+    if parts.len() == 1 {
+        if first == "health" { return now_reply(health(r.query)) }
+        if first == "ready" { return now_reply(e.ready_reply(now)) }
+        if first == "status" { return now_reply(Reply { status: 200, body: e.status_text(now) }) }
+        if first == "plan" { return now_reply(plan(mut e, body)?) }
+        if first == "drain" {
+            drain(mut e, body, conn)?
+            return Routed { reply: .None }
+        }
+        if first == "leases" {
+            return if post { Routed { reply: acquire(mut e, body, conn)? } } else { now_reply(Reply { status: 200, body: e.leases_text(now) }) }
+        }
+        return if post { Routed { reply: reserve(mut e, body, conn)? } } else { now_reply(Reply { status: 200, body: e.holds_text(now) }) }
+    }
+    let id = parts[1].clone()
+    if first == "leases" {
+        return if post { now_reply(e.renew_lease(id, owner_only(body)?)?) } else { Routed { reply: release(mut e, id, body, conn)? } }
+    }
+    if !post { return now_reply(e.release_hold(id, owner_only(body)?)?) }
+    now_reply(if parts[2] == "renew" { renew_hold_of(mut e, id, body)? } else { attribute(mut e, id, body)? })
+}

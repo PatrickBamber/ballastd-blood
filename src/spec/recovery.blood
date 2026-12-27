@@ -1,0 +1,275 @@
+namespace ballast.spec
+
+@derive(Eq, Hash)
+pub struct Restart { rule: str = "", grants: u64 = 2, crashes: u64 = 2 }
+
+@derive(Copy, Eq, Hash)
+pub enum Told { Nothing, Granted, Released }
+
+@derive(Eq, Hash)
+pub struct Process { id: u64, runs: bool = false, told: Told = .Nothing, renewed: u64 = 0 }
+
+@derive(Copy, Eq, Hash)
+pub struct Kept { id: u64, dropped: bool = false, renewed: u64 = 0 }
+
+@derive(Eq, Hash)
+pub struct RestartState {
+    core: ballast.core.Core
+    disk: ballast.core.Core
+    up: bool = true
+    crashes: u64 = 0
+    processes: Vec<Process> = []
+    kept: Vec<Kept> = []
+    full: bool = false
+    reused: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+pub enum RestartAction {
+    Grant
+    Launch { at: u64 }
+    Ready { at: u64 }
+    Renew { at: u64 }
+    Release { at: u64 }
+    Dies { at: u64 }
+    Gone { at: u64 }
+    Reserve
+    RenewHold
+    Drop
+    Fill
+    Crash
+    Recover
+}
+
+@derive(Copy, Eq, Hash)
+pub enum RestartProperty { Down, Up }
+
+@derive(Copy, Eq, Hash)
+pub enum RestartLaw { Recovers }
+
+priv fn blank() -> ballast.core.Core {
+    ballast.core.Core { pools: [ballast.core.Pool { capacity: 9, floor: 1, available: 9 }] }
+}
+
+priv fn rebuilt(c: ballast.core.Core) -> ballast.core.Core {
+    let out = blank()
+    for r in c.records() { out.redo(r) }
+    out
+}
+
+priv fn write(mut s: RestartState, r: ballast.core.Record) {
+    s.disk.redo(r)
+    if s.full && s.core.reflects(r) {
+        s.disk = rebuilt(s.core)
+        s.full = false
+    }
+}
+
+priv fn stage(s: RestartState, id: u64) -> Option<ballast.core.Phase> {
+    if s.core.job_at(id) is .Some(at) { .Some(s.core.jobs[at].phase) } else { .None }
+}
+
+impl verify.Model<RestartState, RestartAction> for Restart {
+    fn init(m: Self, mut out: Vec<RestartState>) {
+        out.push(RestartState { core: blank(), disk: blank() })
+    }
+
+    fn actions(m: Self, s: RestartState, mut out: Vec<RestartAction>) {
+        if s.up {
+            if s.processes.len() < m.grants { out.push(.Grant) }
+            for i in 0..s.processes.len() {
+                out.push(.Launch(i))
+                out.push(.Ready(i))
+                out.push(.Renew(i))
+                out.push(.Release(i))
+                out.push(.Gone(i))
+            }
+            if s.kept.len() == 0 { out.push(.Reserve) }
+            out.push(.RenewHold)
+            out.push(.Drop)
+            if !s.full { out.push(.Fill) }
+            if s.crashes < m.crashes { out.push(.Crash) }
+        } else {
+            out.push(.Recover)
+        }
+        for i in 0..s.processes.len() { out.push(.Dies(i)) }
+    }
+
+    fn step(m: Self, s: RestartState, a: RestartAction) -> Option<RestartState> {
+        let n = s.clone()
+        n.reused = false
+        try {
+            match a {
+                .Grant => {
+                    let id = n.core.issue(0)
+                    for p in s.processes { if p.id == id { n.reused = true } }
+                    for k in s.kept { if k.id == id { n.reused = true } }
+                    let job = ballast.core.Job { lease: id, owner: "a", phase: .Reserved, charge: [1], used: [0], armed: 0, renewed: 0 }
+                    n.core.grant_job(0, job.clone())?
+                    n.core.start_job(id)?
+                    job.phase = .Starting
+                    write(mut n, .Grant(job))
+                    n.processes.push(Process { id })
+                },
+                .Launch { at } => {
+                    if s.processes[at].runs || s.processes[at].told != Told.Nothing || stage(s, s.processes[at].id) != .Some(ballast.core.Phase.Starting) { return .None }
+                    n.processes[at].runs = true
+                },
+                .Ready { at } => {
+                    if !s.processes[at].runs { return .None }
+                    n.core.job_started(s.processes[at].id)?
+                    write(mut n, .Run(s.processes[at].id))
+                    n.processes[at].told = .Granted
+                },
+                .Renew { at } => {
+                    if s.processes[at].renewed > 0 || s.processes[at].told != Told.Granted { return .None }
+                    n.core.renew_job(s.processes[at].id, "a", 1)?
+                    write(mut n, .Renew { lease: s.processes[at].id, at: 1 })
+                    n.processes[at].renewed = 1
+                },
+                .Release { at } => {
+                    if s.processes[at].told != Told.Granted { return .None }
+                    n.core.release_job(s.processes[at].id, "a")?
+                    write(mut n, .Stop(s.processes[at].id))
+                    n.processes[at].told = .Released
+                },
+                .Dies { at } => {
+                    if !s.processes[at].runs { return .None }
+                    let id = s.processes[at].id
+                    if s.up && stage(s, id) != .Some(ballast.core.Phase.Stopping) { return .None }
+                    n.processes[at].runs = false
+                },
+                .Gone { at } => {
+                    if s.processes[at].runs { return .None }
+                    n.core.job_gone(s.processes[at].id, 0)?
+                    write(mut n, .End(s.processes[at].id))
+                },
+                .Reserve => {
+                    let id = n.core.issue(0)
+                    for p in s.processes { if p.id == id { n.reused = true } }
+                    let hold = ballast.core.Hold { id, owner: "b", pool: 0, bytes: 1, ttl: 9, renewed: 0 }
+                    n.core.grant_hold(0, hold.clone())?
+                    write(mut n, .Keep(hold))
+                    n.kept.push(Kept { id })
+                },
+                .RenewHold => {
+                    if s.kept.len() == 0 || s.kept[0].dropped || s.kept[0].renewed > 0 { return .None }
+                    n.core.renew_hold(s.kept[0].id, "b", .None, 1)?
+                    let at = n.core.hold_at(s.kept[0].id) ?? return .None
+                    write(mut n, .Keep(n.core.holds[at].clone()))
+                    n.kept[0].renewed = 1
+                },
+                .Drop => {
+                    if s.kept.len() == 0 || s.kept[0].dropped { return .None }
+                    let _ = n.core.release_hold(s.kept[0].id, "b")?
+                    write(mut n, .Drop(s.kept[0].id))
+                    n.kept[0].dropped = true
+                },
+                .Fill => { n.full = true },
+                .Crash => {
+                    n.up = false
+                    n.crashes += 1
+                    n.core = blank()
+                },
+                .Recover => {
+                    n.up = true
+                    n.core = s.disk.clone()
+                    n.disk = rebuilt(n.core)
+                    n.full = false
+                    for p in s.processes {
+                        if n.core.job_at(p.id) is .Some(_) && !n.core.adopts(p.id, p.runs) {
+                            n.core.stop_job(p.id)?
+                            write(mut n, .Stop(p.id))
+                        }
+                    }
+                },
+            }
+        } catch {
+            _ => return .None,
+        }
+        .Some(n)
+    }
+
+    fn check(m: Self, s: RestartState, mut broken: Vec<verify.FailureId>) {
+        let known = true
+        let kept = true
+        let timers = true
+        let ended = true
+        for p in s.processes {
+            if p.runs && s.disk.job_at(p.id) is .None { known = false }
+            let phase = stage(s, p.id)
+            if s.up && p.runs && phase is .None { known = false }
+            if s.up && p.runs && p.told == Told.Granted && phase != .Some(ballast.core.Phase.Running) { kept = false }
+            if s.up && p.told == Told.Released && phase is .Some(x) && x != ballast.core.Phase.Stopping { ended = false }
+            if s.up && s.core.job_at(p.id) is .Some(at) && s.core.jobs[at].renewed != p.renewed { timers = false }
+        }
+        let holds = true
+        let drops = true
+        for k in s.kept {
+            let found = s.core.hold_at(k.id)
+            if s.up && k.dropped && found is .Some(_) { drops = false }
+            if s.up && !k.dropped {
+                if found is .Some(at) { if s.core.holds[at].renewed != k.renewed { holds = false } } else { holds = false }
+            }
+        }
+        judge(m.rule, "HoldSurvivesCrash", holds, mut broken)
+        judge(m.rule, "DropSurvivesCrash", drops, mut broken)
+        judge(m.rule, "NoOrphanProcess", known, mut broken)
+        judge(m.rule, "LeaseSurvivesCrash", kept, mut broken)
+        judge(m.rule, "ReleaseSurvivesCrash", ended, mut broken)
+        judge(m.rule, "RenewalSurvivesCrash", timers, mut broken)
+        judge(m.rule, "IdsNeverReusedAfterCrash", !s.reused, mut broken)
+        judge(m.rule, "DiskMatchesMemory", !s.up || same_ledger(s.core, s.disk), mut broken)
+    }
+}
+
+priv fn same_ledger(a: ballast.core.Core, b: ballast.core.Core) -> bool {
+    if a.jobs.len() != b.jobs.len() || a.holds.len() != b.holds.len() || a.serial != b.serial { return false }
+    for i in 0..a.holds.len() {
+        if a.holds[i] != b.holds[i] { return false }
+    }
+    for i in 0..a.jobs.len() {
+        if a.jobs[i] != b.jobs[i] { return false }
+    }
+    true
+}
+
+impl verify.Named<RestartAction> for Restart {
+    fn action_name(m: Self, a: RestartAction) -> str {
+        match a {
+            .Grant => "grant",
+            .Launch { at } => "launch $at",
+            .Ready { at } => "ready $at",
+            .Renew { at } => "renew $at",
+            .Release { at } => "release $at",
+            .Dies { at } => "dies $at",
+            .Gone { at } => "gone $at",
+            .Reserve => "reserve",
+            .RenewHold => "renew hold",
+            .Drop => "drop",
+            .Fill => "fill",
+            .Crash => "crash",
+            .Recover => "recover",
+        }
+    }
+}
+
+impl verify.Temporal<RestartState, RestartAction, RestartProperty, RestartLaw> for Restart {
+    fn holds(m: Self, p: RestartProperty, s: RestartState) -> bool {
+        match p {
+            .Down => !s.up,
+            .Up => s.up,
+        }
+    }
+
+    fn law(m: Self, a: RestartAction) -> Option<RestartLaw> {
+        if a == RestartAction.Recover { .Some(.Recovers) } else { .None }
+    }
+
+    fn law_bit(m: Self, law: RestartLaw) -> u8 { 0 }
+
+    fn properties(m: Self, mut props: Vec<verify.Property<RestartProperty>>, mut fair: Vec<verify.Fairness<RestartLaw>>) {
+        props.push(.LeadsTo { trigger: .Down, response: .Up })
+        fair.push(.Weak(.Recovers))
+    }
+}

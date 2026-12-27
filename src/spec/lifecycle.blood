@@ -1,0 +1,181 @@
+namespace ballast.spec
+
+@derive(Eq, Hash)
+pub struct Life { rule: str = "", horizon: u64 = 5, grants: u64 = 2, ttl: u64 = 3, idle: u64 = 2, hold_ttl: u64 = 2 }
+
+@derive(Eq, Hash)
+pub struct Story { id: u64, owner: u64, hold: bool, granted: u64, renewed: u64, stopping: bool = false, gone: bool = false }
+
+@derive(Eq, Hash)
+pub struct LifeState {
+    core: ballast.core.Core
+    now: u64 = 0
+    stories: Vec<Story> = []
+    stranger: bool = false
+    undead: bool = false
+    early: bool = false
+    revived: bool = false
+    overdue: bool = false
+    reused: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+pub enum LifeAction {
+    Acquire { owner: u64 }
+    Reserve { owner: u64 }
+    Renew { at: u64, owner: u64 }
+    Release { at: u64, owner: u64 }
+    Gone { at: u64 }
+    Tick
+    Expire
+}
+
+priv fn owner_name(i: u64) -> str { if i == 0 { "a" } else { "b" } }
+
+priv fn due(m: Life, s: Story) -> u64 {
+    if s.hold { return s.renewed + m.hold_ttl }
+    let hard = if m.ttl == 0 { 1000 } else { s.granted + m.ttl }
+    let soft = if m.idle == 0 { 1000 } else { s.renewed + m.idle }
+    if hard < soft { hard } else { soft }
+}
+
+priv fn told(s: LifeState, id: u64) -> Option<u64> {
+    for i in 0..s.stories.len() {
+        if s.stories[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn begin(m: Life, mut n: LifeState, owner: u64, hold: bool) fails { ballast.core.Refusal } {
+    let id = n.core.issue(0)
+    if told(n, id) is .Some(_) { n.reused = true }
+    if hold {
+        n.core.grant_hold(0, ballast.core.Hold { id, owner: owner_name(owner), pool: 0, bytes: 1, ttl: m.hold_ttl, renewed: n.now })?
+    } else {
+        n.core.grant_job(0, ballast.core.Job { lease: id, owner: owner_name(owner), phase: .Reserved, charge: [1], used: [0], armed: n.now, renewed: n.now, ttl: m.ttl, idle: m.idle })?
+        n.core.start_job(id)?
+        n.core.job_started(id)?
+    }
+    n.stories.push(Story { id, owner, hold, granted: n.now, renewed: n.now })
+}
+
+impl verify.Model<LifeState, LifeAction> for Life {
+    fn init(m: Self, mut out: Vec<LifeState>) {
+        out.push(LifeState { core: ballast.core.Core { pools: [ballast.core.Pool { capacity: 9, floor: 1, available: 9 }] } })
+    }
+
+    fn actions(m: Self, s: LifeState, mut out: Vec<LifeAction>) {
+        for o in 0..2 {
+            if s.stories.len() < m.grants {
+                out.push(.Acquire(o))
+                out.push(.Reserve(o))
+            }
+            for i in 0..s.stories.len() {
+                out.push(.Renew { at: i, owner: o })
+                out.push(.Release { at: i, owner: o })
+            }
+        }
+        for i in 0..s.stories.len() { out.push(.Gone(i)) }
+        if s.now < m.horizon { out.push(.Tick) }
+        out.push(.Expire)
+    }
+
+    fn step(m: Self, s: LifeState, a: LifeAction) -> Option<LifeState> {
+        let n = s.clone()
+        n.stranger = false
+        n.undead = false
+        n.early = false
+        n.revived = false
+        n.overdue = false
+        n.reused = false
+        try {
+            match a {
+                .Acquire { owner } => begin(m, mut n, owner, false)?,
+                .Reserve { owner } => begin(m, mut n, owner, true)?,
+                .Renew { at, owner } => {
+                    let was = s.stories[at].clone()
+                    if was.hold { n.core.renew_hold(was.id, owner_name(owner), .None, s.now)? } else { n.core.renew_job(was.id, owner_name(owner), s.now)? }
+                    if owner != was.owner { n.stranger = true }
+                    if was.gone || was.stopping { n.undead = true }
+                    if s.now >= due(m, was) { n.revived = true }
+                    n.stories[at].renewed = s.now
+                },
+                .Release { at, owner } => {
+                    let was = s.stories[at].clone()
+                    if was.hold {
+                        let _ = n.core.release_hold(was.id, owner_name(owner))?
+                        n.stories[at].gone = true
+                    } else {
+                        n.core.release_job(was.id, owner_name(owner))?
+                        n.stories[at].stopping = true
+                    }
+                    if owner != was.owner { n.stranger = true }
+                    if was.gone || was.stopping { n.undead = true }
+                },
+                .Gone { at } => {
+                    if s.stories[at].hold { return .None }
+                    n.core.job_gone(s.stories[at].id, 0)?
+                    if s.stories[at].gone { n.undead = true }
+                    n.stories[at].gone = true
+                },
+                .Tick => n.now = s.now + 1,
+                .Expire => {
+                    for h in n.core.expire_holds(s.now) {
+                        if told(s, h.id) is .Some(i) {
+                            if s.now < due(m, s.stories[i]) { n.early = true }
+                            n.stories[i].gone = true
+                        }
+                    }
+                    for id in n.core.expired_jobs(s.now) {
+                        n.core.stop_job(id)?
+                        if told(s, id) is .Some(i) {
+                            if s.now < due(m, s.stories[i]) { n.early = true }
+                            n.stories[i].stopping = true
+                        }
+                    }
+                    for t in n.stories {
+                        if !t.gone && !t.stopping && s.now >= due(m, t) { n.overdue = true }
+                    }
+                },
+            }
+        } catch {
+            _ => return .None,
+        }
+        .Some(n)
+    }
+
+    fn check(m: Self, s: LifeState, mut broken: Vec<verify.FailureId>) {
+        let once = true
+        let live: u64 = 0
+        for t in s.stories {
+            let count: u64 = 0
+            for j in s.core.jobs { if j.lease == t.id { count += 1 } }
+            for h in s.core.holds { if h.id == t.id { count += 1 } }
+            if t.gone && count != 0 || !t.gone && count != 1 { once = false }
+            if !t.gone { live += 1 }
+        }
+        if s.core.jobs.len() + s.core.holds.len() != live { once = false }
+        judge(m.rule, "NoDoubleGrant", once, mut broken)
+        judge(m.rule, "FreedExactlyOnce", s.core.headroom(0) == 9 - live.to_i64(), mut broken)
+        judge(m.rule, "IdsNeverReused", !s.reused, mut broken)
+        judge(m.rule, "OnlyTheOwner", !s.stranger, mut broken)
+        judge(m.rule, "EndedStaysEnded", !s.undead, mut broken)
+        judge(m.rule, "NoEarlyExpiry", !s.early, mut broken)
+        judge(m.rule, "ExpiredIsNotRenewed", !s.revived, mut broken)
+        judge(m.rule, "ExpiryLeavesNoneBehind", !s.overdue, mut broken)
+    }
+}
+
+impl verify.Named<LifeAction> for Life {
+    fn action_name(m: Self, a: LifeAction) -> str {
+        match a {
+            .Acquire { owner } => "acquire by ${owner_name(owner)}",
+            .Reserve { owner } => "reserve by ${owner_name(owner)}",
+            .Renew { at, owner } => "renew $at by ${owner_name(owner)}",
+            .Release { at, owner } => "release $at by ${owner_name(owner)}",
+            .Gone { at } => "gone $at",
+            .Tick => "tick",
+            .Expire => "expire",
+        }
+    }
+}

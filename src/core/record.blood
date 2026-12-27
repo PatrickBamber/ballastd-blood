@@ -1,0 +1,73 @@
+namespace ballast.core
+
+pub enum Record {
+    Serial { value: u64 }
+    Grant { job: Job }
+    Run { lease: u64 }
+    Renew { lease: u64, at: u64 }
+    Stop { lease: u64 }
+    End { lease: u64 }
+    Keep { hold: Hold }
+    Drop { id: u64 }
+}
+
+priv fn raise(mut c: Core, serial: u64) {
+    if serial > c.serial { c.serial = serial }
+}
+
+pub fn Core.redo(mut c: Core, r: Record) {
+    match r {
+        .Serial { value } => raise(mut c, value),
+        .Grant { job } => {
+            raise(mut c, job.lease >> 16)
+            c.jobs.push(job.clone())
+        },
+        .Run { lease } => {
+            if c.job_at(lease) is .Some(at) { c.jobs[at].phase = Phase.Running }
+        },
+        .Renew { lease, at } => {
+            if c.job_at(lease) is .Some(i) { c.jobs[i].renewed = at }
+        },
+        .Stop { lease } => {
+            if c.job_at(lease) is .Some(at) { c.jobs[at].phase = Phase.Stopping }
+        },
+        .End { lease } => c.jobs.retain({ j => j.lease != lease }),
+        .Keep { hold } => {
+            raise(mut c, hold.id >> 16)
+            let id = hold.id
+            c.holds.retain({ h => h.id != id })
+            c.holds.push(hold.clone())
+        },
+        .Drop { id } => c.holds.retain({ h => h.id != id }),
+    }
+}
+
+pub fn Core.adopts(c: Core, lease: u64, alive: bool) -> bool {
+    if c.job_at(lease) is .Some(at) { alive && c.jobs[at].phase == Phase.Running } else { false }
+}
+
+pub fn Core.records(c: Core) -> Vec<Record> {
+    let out: Vec<Record> = [.Serial(c.serial)]
+    for j in c.jobs {
+        let job = j.clone()
+        job.phase = Phase.Starting
+        out.push(.Grant(job))
+        if j.phase == Phase.Running || j.phase == Phase.Stopping { out.push(.Run(j.lease)) }
+        if j.phase == Phase.Stopping { out.push(.Stop(j.lease)) }
+    }
+    for h in c.holds { out.push(.Keep(h.clone())) }
+    out
+}
+
+pub fn Core.reflects(c: Core, r: Record) -> bool {
+    match r {
+        .Serial { value } => c.serial >= value,
+        .Grant { job } => c.job_at(job.lease) is .Some(_),
+        .Run { lease } => if c.job_at(lease) is .Some(at) { c.jobs[at].phase == Phase.Running || c.jobs[at].phase == Phase.Stopping } else { false },
+        .Renew { lease, at } => if c.job_at(lease) is .Some(i) { c.jobs[i].renewed == at } else { false },
+        .Stop { lease } => if c.job_at(lease) is .Some(at) { c.jobs[at].phase == Phase.Stopping } else { false },
+        .End { lease } => c.job_at(lease) is .None,
+        .Keep { hold } => if c.hold_at(hold.id) is .Some(at) { c.holds[at].renewed == hold.renewed && c.holds[at].ttl == hold.ttl } else { false },
+        .Drop { id } => c.hold_at(id) is .None,
+    }
+}

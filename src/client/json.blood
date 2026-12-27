@@ -1,0 +1,94 @@
+namespace ballast.client
+
+pub fn member(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { x.to_owned() } else { std.json.Value.Null }
+}
+
+pub fn text_of(v: std.json.Value, key: str) -> str {
+    let x = member(v, key)
+    x.as_str() ?? (if x.is_null() { "None" } else { x.encode() })
+}
+
+pub fn items_of(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    entries(member(v, key))
+}
+
+pub fn entries(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } {
+        for i in 0..items.len() { out.push(items[i].clone()) }
+    }
+    out
+}
+
+pub fn keys_of(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() { out.push(keys[i].clone()) }
+    }
+    out.sort()
+    out
+}
+
+pub fn dump(v: std.json.Value, pretty: bool) -> str {
+    let out = ""
+    put(v, pretty, 1, mut out)
+    out
+}
+
+priv fn line(pretty: bool, depth: u64, first: bool, mut out: str) {
+    if !first { out.push(if pretty { "," } else { ", " }) }
+    if pretty {
+        out.push("\n")
+        for _ in 0..depth { out.push("  ") }
+    }
+}
+
+priv fn put(v: std.json.Value, pretty: bool, depth: u64, mut out: str) {
+    if v.is_array() {
+        let all = entries(v)
+        if all.len() == 0 {
+            out.push("[]")
+            return
+        }
+        out.push("[")
+        for i in 0..all.len() {
+            line(pretty, depth, i == 0, mut out)
+            put(all[i], pretty, depth + 1, mut out)
+        }
+        line(pretty, depth - 1, true, mut out)
+        out.push("]")
+    } else if v.is_object() {
+        let keys = keys_of(v)
+        if keys.len() == 0 {
+            out.push("{}")
+            return
+        }
+        out.push("{")
+        for i in 0..keys.len() {
+            line(pretty, depth, i == 0, mut out)
+            out.push(quote(keys[i]))
+            out.push(": ")
+            put(member(v, keys[i]), pretty, depth + 1, mut out)
+        }
+        line(pretty, depth - 1, true, mut out)
+        out.push("}")
+    } else {
+        out.push(v.encode())
+    }
+}
+
+pub fn quote(s: str) -> str {
+    let j = ballast.text.Json.new()
+    j.text(s)
+    (move j).done()
+}
+
+pub fn joined(parts: Vec<str>, gap: str) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(gap) }
+        out.push(parts[i])
+    }
+    out
+}

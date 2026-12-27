@@ -1,0 +1,169 @@
+namespace ballast.text
+
+pub const GIB: u64 = 1073741824
+
+pub fn is_identifier(s: str) -> bool {
+    if s.len() == 0 || s.len() > 63 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        let joint = c == '.' || c == '_' || c == ':' || c == '-'
+        if !plain && (i == 0 || !joint) { return false }
+    }
+    true
+}
+
+pub fn parse_quantity(s: str) -> Option<u64> {
+    let digits: u64 = 0
+    while digits < s.len() && s.byte(digits) >= '0' && s.byte(digits) <= '9' { digits += 1 }
+    if digits == 0 || digits == s.len() { return .None }
+    let unit = s[digits..]
+    let shift: u64 = 0
+    if unit == "B" {
+        shift = 0
+    } else if unit == "KiB" {
+        shift = 10
+    } else if unit == "MiB" {
+        shift = 20
+    } else if unit == "GiB" {
+        shift = 30
+    } else if unit == "TiB" {
+        shift = 40
+    } else if unit == "PiB" {
+        shift = 50
+    } else {
+        return .None
+    }
+    let head = s[..digits]
+    let n = std.num.parse_u64(head) ?? return .None
+    let limit: u64 = 9223372036854775807
+    if n > (limit >> shift) { return .None }
+    .Some(n << shift)
+}
+
+pub fn parse_size(s: str) -> Option<u64> {
+    let plain = s.len() > 0
+    for i in 0..s.len() {
+        if s.byte(i) < '0' || s.byte(i) > '9' { plain = false }
+    }
+    let n = if plain { std.num.parse_u64(s) ?? return .None } else { parse_quantity(s)? }
+    if n == 0 || n > 9223372036854775807 { .None } else { .Some(n) }
+}
+
+pub fn gib(n: i64) -> str {
+    let out = ""
+    out.push_f64(n.to_f64() / 1073741824.0, 2)
+    out.push("GiB")
+    out
+}
+
+pub fn hex12(n: u64) -> str {
+    let out = ""
+    out.push_hex_u64(n, 12)
+    out
+}
+
+pub fn parse_id(s: str, prefix: str) -> Option<u64> {
+    if !s.starts_with(prefix) || s.len() != prefix.len() + 12 { return .None }
+    let tail = s[prefix.len()..]
+    for i in 0..tail.len() {
+        let c = tail.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return .None }
+    }
+    .Some(std.num.parse_u64_radix(tail, 16) ?? return .None)
+}
+
+pub struct Json { bytes: std.bytes.Bytes }
+
+pub fn Json.new() -> Json {
+    Json { bytes: std.bytes.Bytes.with_capacity(512) }
+}
+
+priv fn comma(mut j: Json) {
+    let n = j.bytes.len()
+    if n == 0 { return }
+    let last = j.bytes.byte(n - 1)
+    if last != '{' && last != '[' && last != ':' { j.bytes.push_byte(',') }
+}
+
+pub fn Json.open(mut j: Json) {
+    comma(mut j)
+    j.bytes.push_byte('{')
+}
+
+pub fn Json.close(mut j: Json) {
+    j.bytes.push_byte('}')
+}
+
+pub fn Json.open_list(mut j: Json) {
+    comma(mut j)
+    j.bytes.push_byte('[')
+}
+
+pub fn Json.close_list(mut j: Json) {
+    j.bytes.push_byte(']')
+}
+
+pub fn Json.key(mut j: Json, name: str) {
+    comma(mut j)
+    std.json.push_str(mut j.bytes, name)
+    j.bytes.push_byte(':')
+}
+
+pub fn Json.raw(mut j: Json, text: str) {
+    comma(mut j)
+    j.bytes.push_str(text)
+}
+
+pub fn Json.text(mut j: Json, value: str) {
+    comma(mut j)
+    std.json.push_str(mut j.bytes, value)
+}
+
+pub fn Json.num(mut j: Json, value: u64) {
+    comma(mut j)
+    j.bytes.push_u64(value)
+}
+
+pub fn Json.int(mut j: Json, value: i64) {
+    comma(mut j)
+    j.bytes.push_i64(value)
+}
+
+pub fn Json.float(mut j: Json, value: f64) {
+    comma(mut j)
+    j.bytes.push_str("$value")
+}
+
+pub fn Json.flag(mut j: Json, value: bool) {
+    j.raw(if value { "true" } else { "false" })
+}
+
+pub fn Json.null(mut j: Json) {
+    j.raw("null")
+}
+
+pub fn Json.maybe_text(mut j: Json, value: Option<str>) {
+    if value is .Some(v) { j.text(v) } else { j.null() }
+}
+
+pub fn Json.maybe_num(mut j: Json, value: Option<u64>) {
+    if value is .Some(v) { j.num(v) } else { j.null() }
+}
+
+pub fn Json.maybe_seconds(mut j: Json, ns: u64) {
+    if ns == 0 { j.null() } else { j.float(seconds(ns.to_i64())) }
+}
+
+pub fn Json.done(move j: Json) -> str {
+    let bytes = move j.bytes
+    bytes.into_str_lossy()
+}
+
+pub fn seconds(ns: i64) -> f64 {
+    ns.to_f64() / 1000000000.0
+}
+
+pub fn nanos(s: f64) -> u64 {
+    (s * 1000000000.0).to_u64()
+}

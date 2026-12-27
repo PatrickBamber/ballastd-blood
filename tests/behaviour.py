@@ -1,0 +1,1676 @@
+import contextlib
+import http.client
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from harness import BLOOD, READ, TOKEN, Daemon, blake3, workload
+
+KIND = sys.argv[1] if len(sys.argv) > 1 else "blood"
+PORT = 18121 if KIND == "blood" else 18181
+BOTH, OWN = [], []
+
+
+def both(test):
+    BOTH.append(test)
+    return test
+
+
+def own(test):
+    OWN.append(test)
+    return test
+
+
+def acquire(d, name, owner="a", **more):
+    return d.call("POST", "/leases", {"workload": name, "owner": owner, **more}, fresh=True)
+
+
+def reserve(d, size, owner="a", **more):
+    return d.call("POST", "/reservations", {"size": size, "owner": owner, **more}, fresh=True)
+
+
+def pool(d):
+    return d.call("GET", "/status", fresh=True)[1]["pools"][0]
+
+
+def pids_of(d):
+    group = Path(f"/proc/{d.pid}/cgroup").read_text().strip().partition("::")[2]
+    top = Path("/sys/fs/cgroup" + group).parent
+    return {int(p) for f in top.glob("workloads/*/cgroup.procs") for p in f.read_text().split()}
+
+
+BASE = dict(capacity=100 << 30, floor=1 << 30)
+
+
+def roomy(port, *more, **options):
+    return Daemon(KIND, port, [workload("small", "64MiB"), *more], **{**BASE, **options})
+
+
+def tight(port, *more, **options):
+    return Daemon(KIND, port, [workload("two", "2GiB"), *more], fake=True, **options)
+
+
+@both
+def eviction_makes_room_for_a_higher_priority(port):
+    more = [workload("big", "4GiB"), "[policies.big]\npriority = 5\n"]
+    with tight(port, *more) as d:
+        first = acquire(d, "two")[1]
+        status, second = acquire(d, "big", "b")
+        assert status == 201 and second["evicted"] == [first["workload_id"]], (status, second)
+        status, body = d.call("POST", f"/leases/{first['lease']['lease_id']}/renew", {"owner": "a"})
+        assert (status, body["error"]["code"]) == (410, "lease_evicted"), (status, body)
+        want = f"{first['workload_id']} was stopped to free memory for workload {second['workload_id']}, which ended lease {first['lease']['lease_id']}. Do not start it again right away. Retry after 60 s."
+        assert body["error"]["message"] == want, (want, body["error"]["message"])
+        status, body = acquire(d, "two", "c")
+        assert status == 409, (status, body)
+
+
+@both
+def a_lower_priority_evicts_nobody(port):
+    more = [workload("big", "4GiB"), "[policies.big]\npriority = 5\n"]
+    with tight(port, *more) as d:
+        assert acquire(d, "big")[0] == 201
+        status, body = acquire(d, "two", "b")
+        assert (status, body["error"]["code"]) == (409, "insufficient_memory"), (status, body)
+        assert len(d.call("GET", "/leases")[1]) == 1
+
+
+@both
+def an_evicted_profile_cools_down_before_it_evicts(port):
+    with tight(port, workload("other", "4GiB")) as d:
+        assert acquire(d, "two")[0] == 201
+        assert acquire(d, "other", "b")[0] == 201
+        status, body = acquire(d, "two", "a")
+        assert status == 409, (status, body)
+        leases = d.call("GET", "/leases")[1]
+        assert [x["owner"] for x in leases] == ["b"], leases
+
+
+@both
+def a_reservation_waits_until_there_is_room(port):
+    with tight(port) as d:
+        held = reserve(d, "4GiB")[1]["reservation"]["reservation_id"]
+        with ThreadPoolExecutor(1) as other:
+            began = time.monotonic()
+            later = other.submit(reserve, d, "4GiB", "b", wait_s=10)
+            time.sleep(0.5)
+            assert not later.done()
+            assert d.call("DELETE", f"/reservations/{held}", {"owner": "a"})[0] == 200
+            assert later.result()[0] == 201
+            assert 0.4 < time.monotonic() - began < 3
+
+
+@both
+def a_wait_ends_at_its_deadline(port):
+    with tight(port) as d:
+        reserve(d, "4GiB")
+        began = time.monotonic()
+        status, body = reserve(d, "4GiB", "b", wait_s=1)
+        took = time.monotonic() - began
+        assert (status, body["error"]["code"]) == (409, "insufficient_memory"), body
+        assert 0.9 < took < 2.5, took
+
+
+@both
+def leases_and_reservations_expire_on_time(port):
+    with tight(port) as d:
+        acquire(d, "two", ttl_s=1.5)
+        reserve(d, "1GiB", ttl_s=1.5)
+        time.sleep(1.0)
+        assert pool(d)["headroom_bytes"] == 3 << 30
+        time.sleep(1.5)
+        state = d.call("GET", "/status")[1]
+        assert (state["leases"], state["reservations"]) == ([], []), state
+        assert state["pools"][0]["headroom_bytes"] == 6 << 30
+
+
+@both
+def renewing_keeps_an_idle_lease(port):
+    with tight(port) as d:
+        lease = acquire(d, "two", idle_ttl_s=1.2)[1]["lease"]["lease_id"]
+        for _ in range(4):
+            time.sleep(0.6)
+            assert d.call("POST", f"/leases/{lease}/renew", {"owner": "a"})[0] == 200
+        time.sleep(2.0)
+        assert d.call("POST", f"/leases/{lease}/renew", {"owner": "a"})[0] in (404, 410)
+
+
+@both
+def a_release_ends_the_process_and_its_group(port):
+    with roomy(port, workload("tree", "64MiB", argv='["/bin/sh", "-c", "sleep 600 & sleep 600"]')) as d:
+        lease = acquire(d, "tree")[1]["lease"]["lease_id"]
+        time.sleep(0.2)
+        running = pids_of(d)
+        assert len(running) >= 2, running
+        assert d.call("DELETE", f"/leases/{lease}", {"owner": "a"})[0] == 200
+        assert not [p for p in running if Path(f"/proc/{p}").exists()]
+
+
+@both
+def a_stubborn_process_is_killed_after_its_grace(port):
+    with roomy(port, workload("deaf", "64MiB", argv='["/bin/sh", "-c", "trap \\"\\" TERM; while :; do sleep 1; done"]')) as d:
+        lease = acquire(d, "deaf")[1]["lease"]["lease_id"]
+        time.sleep(0.3)
+        running = pids_of(d)
+        began = time.monotonic()
+        assert d.call("DELETE", f"/leases/{lease}", {"owner": "a"})[0] == 200
+        assert 1.5 < time.monotonic() - began < 6
+        assert not [p for p in running if Path(f"/proc/{p}").exists()]
+
+
+@both
+def a_killed_daemon_adopts_what_still_runs(port):
+    d = roomy(port)
+    d.kill_mode = "process"
+    d.properties = ["-p", "Restart=always", "-p", "RestartSec=0.5"]
+    with d:
+        kept = acquire(d, "small")[1]["lease"]["lease_id"]
+        held = reserve(d, "1GiB")[1]["reservation"]["reservation_id"]
+        running = pids_of(d)
+        os.kill(d.pid, signal.SIGKILL)
+        time.sleep(0.2)
+        assert all(Path(f"/proc/{p}").exists() for p in running)
+        d.wait_ready()
+        state = d.call("GET", "/status")[1]
+        assert [x["lease_id"] for x in state["leases"]] == [kept], state["leases"]
+        assert [x["reservation_id"] for x in state["reservations"]] == [held]
+        assert pids_of(d) == running
+        assert d.call("DELETE", f"/leases/{kept}", {"owner": "a"})[0] == 200
+        assert not [p for p in running if Path(f"/proc/{p}").exists()]
+
+
+@both
+def a_workload_that_ends_loses_its_lease(port):
+    with roomy(port, workload("short", "64MiB", argv='["/usr/bin/sleep", "1"]')) as d:
+        assert acquire(d, "short")[0] == 201
+        time.sleep(4)
+        assert d.call("GET", "/leases")[1] == []
+
+
+@both
+def a_program_that_does_not_exist_is_reported(port):
+    with roomy(port, workload("none", "64MiB", argv='["/nonexistent/program"]')) as d:
+        status, body = acquire(d, "none")
+        assert status >= 500, (status, body)
+        time.sleep(0.5)
+        assert d.call("GET", "/leases")[1] == []
+
+
+@both
+def an_attributed_reservation_owes_only_what_is_unused(port):
+    code = "import time; b = bytearray(300 << 20); b[::4096] = b'x' * len(b[::4096]); print('ready', flush=True); time.sleep(600)"
+    with roomy(port) as d, subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE) as job:
+        try:
+            job.stdout.readline()
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            status, body = reserve(d, "1GiB", pid=job.pid, boot_id=boot)
+            assert status == 201, body
+            time.sleep(1.5)
+            one = d.call("GET", "/reservations")[1][0]
+            assert one["attribution"] == "pid" and one["usage_bytes"] > 280 << 20, one
+            assert one["debt_bytes"] == (1 << 30) - one["usage_bytes"], one
+        finally:
+            job.kill()
+
+
+@both
+def draining_ends_everything_and_opens_again(port):
+    with tight(port) as d:
+        acquire(d, "two")
+        reserve(d, "1GiB")
+        assert d.call("POST", "/drain", {})[0] == 200
+        assert d.call("GET", "/leases")[1] == []
+        assert reserve(d, "1GiB")[0] == 201
+        assert d.call("POST", "/drain", {"close": True})[0] == 200
+        assert reserve(d, "1GiB")[0] == 503
+
+
+@both
+def scopes_are_enforced_on_every_route(port):
+    with tight(port) as d:
+        routes = [("GET", "/ready"), ("GET", "/status"), ("GET", "/leases"), ("POST", "/leases"), ("POST", "/leases/x/renew"), ("DELETE", "/leases/x"),
+                  ("GET", "/reservations"), ("POST", "/reservations"), ("POST", "/reservations/x/renew"), ("DELETE", "/reservations/x"), ("POST", "/drain")]
+        assert d.call("GET", "/health", token=None, fresh=True)[0] == 200
+        for method, path in routes:
+            body = None if method == "GET" else {}
+            assert d.call(method, path, body, token=None, fresh=True)[0] == 401, (method, path)
+            assert d.call(method, path, body, token=TOKEN[:-1] + "x", fresh=True)[0] == 401, (method, path)
+            seen = d.call(method, path, body, token=READ, fresh=True)[0]
+            assert seen == (200 if method == "GET" else 403), (method, path, seen)
+
+
+@own
+def the_queue_is_bounded_and_fair(port):
+    with tight(port, api="queue_limit = 2\n") as d:
+        held = reserve(d, "4GiB")[1]["reservation"]["reservation_id"]
+        order = []
+
+        def ask(name, size):
+            status, body = reserve(d, size, name, wait_s=8, ttl_s=0.5)
+            order.append((name, status))
+            return status, body
+
+        with ThreadPoolExecutor(4) as pool_:
+            first = pool_.submit(ask, "first", "4GiB")
+            time.sleep(0.2)
+            second = pool_.submit(ask, "second", "1GiB")
+            time.sleep(0.2)
+            status, body = reserve(d, "1GiB", "third", wait_s=1)
+            assert (status, body["error"]["code"]) == (503, "queue_full"), body
+            status, body = reserve(d, "1GiB", "fourth")
+            assert status == 409, (status, body)
+            assert order == []
+            d.call("DELETE", f"/reservations/{held}", {"owner": "a"})
+            assert first.result()[0] == 201 and second.result()[0] == 201
+            assert [name for name, _ in order] == ["first", "second"], order
+
+
+@own
+def a_client_that_leaves_gives_up_its_place(port):
+    with tight(port, api="queue_limit = 1\n") as d:
+        held = reserve(d, "4GiB")[1]["reservation"]["reservation_id"]
+        s = socket.create_connection(("127.0.0.1", d.port))
+        body = json.dumps({"size": "4GiB", "owner": "gone", "wait_s": 30})
+        s.sendall(f"POST /reservations HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {TOKEN}\r\ncontent-length: {len(body)}\r\n\r\n{body}".encode())
+        time.sleep(0.3)
+        s.close()
+        time.sleep(0.7)
+        d.call("DELETE", f"/reservations/{held}", {"owner": "a"})
+        status, reply = reserve(d, "4GiB", "next")
+        assert status == 201, (status, reply)
+        assert [r["owner"] for r in d.call("GET", "/reservations")[1]] == ["next"]
+
+
+@own
+def workloads_inherit_no_descriptors(port):
+    with roomy(port) as d:
+        acquire(d, "small")
+        for p in pids_of(d):
+            fds = {f.name: os.readlink(f) for f in Path(f"/proc/{p}/fd").iterdir()}
+            assert set(fds) <= {"0", "1", "2"} and set(fds.values()) == {"/dev/null"}, fds
+            held = Path(f"/proc/{p}/environ").read_bytes()
+            assert b"TOKEN" not in held, held
+            masks = dict(row.split(":\t") for row in Path(f"/proc/{p}/status").read_text().splitlines() if ":\t" in row)
+            assert int(masks["SigBlk"], 16) == 0 and int(masks["SigIgn"], 16) == 0, masks["SigBlk"]
+
+
+@own
+def hostile_requests_are_refused(port):
+    def raw(d, data, limit=8):
+        s = socket.create_connection(("127.0.0.1", d.port), timeout=limit)
+        s.sendall(data)
+        out = b""
+        try:
+            while part := s.recv(4096):
+                out += part
+        except TimeoutError:
+            pass
+        s.close()
+        return out.split(b"\r\n")[0]
+
+    auth = f"authorization: Bearer {TOKEN}\r\n".encode()
+    with tight(port) as d:
+        assert b"413" in raw(d, b"POST /leases HTTP/1.1\r\n" + auth + b"content-length: 70000\r\n\r\n")
+        assert b"431" in raw(d, b"GET /status HTTP/1.1\r\nx: " + b"a" * 20000)
+        assert b"400" in raw(d, b"POST /leases HTTP/1.1\r\n" + auth + b"content-length: 2\r\ncontent-length: 3\r\n\r\n{}")
+        assert b"501" in raw(d, b"POST /leases HTTP/1.1\r\n" + auth + b"transfer-encoding: chunked\r\n\r\n0\r\n\r\n")
+        assert b"400" in raw(d, b"\x00\x01\x02\r\n\r\n")
+        assert b"505" in raw(d, b"GET /health HTTP/2.0\r\n\r\n")
+        assert b"401" in raw(d, b"POST /leases HTTP/1.1\r\ncontent-length: 60000\r\n\r\n")
+        for body in (b"{", b"[" * 60000, b'{"owner":"a","workload":"two","x":1}', b'{"owner":"../a","workload":"two"}', b'"' + b"\xff" * 10 + b'"'):
+            head = b"POST /leases HTTP/1.1\r\nconnection: close\r\n" + auth + f"content-length: {len(body)}\r\n\r\n".encode()
+            assert b"422" in raw(d, head + body), body[:40]
+        socks = [socket.create_connection(("127.0.0.1", d.port)) for _ in range(300)]
+        time.sleep(0.3)
+        for s in socks:
+            s.close()
+        time.sleep(0.3)
+        assert d.call("GET", "/health", fresh=True)[0] == 200
+
+
+@own
+def a_damaged_or_torn_journal(port):
+    d = tight(port)
+    with d:
+        kept = reserve(d, "1GiB", ttl_s=600)[1]["reservation"]["reservation_id"]
+        d.process.kill()
+        d.process.wait()
+        path = d.home / "state" / "journal"
+        whole = path.read_bytes()
+        path.write_bytes(whole + b"0123456789abcdef {\"t\":\"dr")
+        d.start()
+        assert [r["reservation_id"] for r in d.call("GET", "/reservations")[1]] == [kept]
+        d.process.kill()
+        d.process.wait()
+        text = path.read_bytes()
+        path.write_bytes(text[:20] + bytes([text[20] ^ 1]) + text[21:] + text.splitlines(True)[-1])
+        out = subprocess.run(d.argv(), env={**os.environ, "BALLASTD_MUTATE_TOKEN": TOKEN}, capture_output=True, text=True, timeout=10)
+        assert out.returncode == 2 and "damaged" in out.stderr, out
+
+
+@own
+def it_refuses_to_start_unsafely(port):
+    d = tight(port)
+    try:
+        clean = {k: v for k, v in os.environ.items() if "BALLAST" not in k}
+        out = subprocess.run(d.argv(), env=clean, capture_output=True, text=True, timeout=10)
+        assert out.returncode == 2 and "BALLASTD_MUTATE_TOKEN" in out.stderr, out
+        d.config.write_text(d.config.read_text().replace("127.0.0.1", "0.0.0.0"))
+        out = subprocess.run(d.argv(), env={**clean, "BALLASTD_MUTATE_TOKEN": TOKEN}, capture_output=True, text=True, timeout=10)
+        assert out.returncode == 2 and "127.0.0.1" in out.stderr, out
+        d.config.write_text(d.config.read_text().replace("0.0.0.0", "127.0.0.1"))
+        d.start()
+        out = subprocess.run(d.argv() + ["--port", str(port + 1000)], env={**clean, "BALLASTD_MUTATE_TOKEN": TOKEN}, capture_output=True, text=True, timeout=10)
+        assert out.returncode == 2 and "another daemon" in out.stderr, out
+    finally:
+        d.close()
+
+def eater(mib):
+    code = f"import time; b = bytearray(b'x') * ({mib} << 20); print('ready', flush=True); time.sleep(120)"
+    child = subprocess.Popen([sys.executable, "-I", "-c", code], stdout=subprocess.PIPE)
+    child.stdout.readline()
+    return child
+
+
+def group_of(pid):
+    return Path(f"/proc/{pid}/cgroup").read_text().strip().partition("::")[2]
+
+
+def held(d):
+    return {h["reservation_id"]: h for h in d.call("GET", "/reservations", fresh=True)[1]}
+
+
+def refused_as_counted_twice(answer):
+    status, body = answer
+    assert (status, body.get("error", {}).get("code")) == (422, "invalid_reservation"), (status, body)
+    assert body["error"]["message"].startswith("its memory would be counted twice: "), body
+
+
+@both
+def memory_is_never_attributed_twice(port):
+    job, other = eater(50), eater(50)
+    try:
+        with roomy(port) as d:
+            status, first = reserve(d, "1GiB", pid=job.pid)
+            assert status == 201, first
+            first = first["reservation"]["reservation_id"]
+            for size in ("1GiB", "99GiB"):
+                refused_as_counted_twice(reserve(d, size, "b", pid=job.pid))
+            refused_as_counted_twice(reserve(d, "1GiB", "b", cgroup=group_of(job.pid)))
+            refused_as_counted_twice(reserve(d, "1GiB", "b", cgroup=os.path.dirname(group_of(job.pid))))
+            for path in (group_of(job.pid) + "/", "/", "/a//b", "/a/../b", "/a b"):
+                status, body = reserve(d, "1GiB", "b", cgroup=path)
+                assert (status, body["error"]["code"]) == (422, "validation_error"), (path, status, body)
+            for target in ({"pid": 1}, {"pid": 4194303}, {"cgroup": "/no/such"}):
+                status, body = reserve(d, "1GiB", "b", **target)
+                assert (status, body["error"]["code"]) == (422, "invalid_reservation"), (target, status, body)
+            assert acquire(d, "small")[0] == 201
+            inside = max(pids_of(d))
+            refused_as_counted_twice(reserve(d, "1GiB", "b", pid=inside))
+            refused_as_counted_twice(reserve(d, "1GiB", "b", cgroup=group_of(inside)))
+            refused_as_counted_twice(reserve(d, "1GiB", "b", cgroup=os.path.dirname(group_of(inside))))
+            second = reserve(d, "1GiB", "b")[1]["reservation"]["reservation_id"]
+
+            def attribute(rid, owner, **target):
+                return d.call("POST", f"/reservations/{rid}/attribution", {"owner": owner, **target}, fresh=True)
+
+            refused_as_counted_twice(attribute(second, "b", pid=job.pid))
+            refused_as_counted_twice(attribute(second, "b", pid=inside))
+            for want, answer in (
+                (404, attribute("rsv-0123456789ab", "b", pid=other.pid)),
+                (409, attribute(second, "z", pid=other.pid)),
+                (200, attribute(second, "b", pid=other.pid)),
+                (200, attribute(second, "b", pid=other.pid)),
+                (409, attribute(second, "b", pid=os.getpid())),
+            ):
+                assert answer[0] == want, (want, answer)
+            assert len(held(d)) == 2
+    finally:
+        for child in (job, other):
+            child.kill()
+            child.wait()
+
+
+def move(pid, group):
+    Path(f"/sys/fs/cgroup{group}/cgroup.procs").write_text(str(pid))
+
+
+@contextlib.contextmanager
+def groups(port, *names):
+    units, children = [f"bbtest-{name}-{port}.scope" for name in names], []
+    try:
+        for unit in units:
+            children.append(subprocess.Popen(["systemd-run", "--quiet", "--user", "--scope", "--collect", f"--unit={unit}", "/usr/bin/sleep", "60"]))
+        for unit, child in zip(units, children):
+            for _ in range(100):
+                if unit in group_of(child.pid):
+                    break
+                time.sleep(0.05)
+        yield [group_of(child.pid) for child in children]
+    finally:
+        subprocess.run(["systemctl", "--user", "stop", *units], capture_output=True)
+        for child in children:
+            child.kill()
+            child.wait()
+
+
+@contextlib.contextmanager
+def script(code):
+    child = subprocess.Popen([sys.executable, "-I", "-c", textwrap.dedent(code)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        yield child, child.stdout.readline().split()
+    finally:
+        child.kill()
+        child.wait()
+
+
+def granted(answer):
+    assert answer[0] == 201, answer
+    return answer[1]["reservation"]["reservation_id"]
+
+
+def in_full(d, *rids):
+    now = held(d)
+    for rid in rids:
+        assert (now[rid]["usage_bytes"], now[rid]["debt_bytes"]) == (None, 1 << 30), now
+
+
+@both
+def targets_that_come_to_overlap_are_held_in_full(port):
+    outside = eater(200)
+    try:
+        with roomy(port) as d:
+            rid = granted(reserve(d, "1GiB", "b", pid=outside.pid))
+            assert acquire(d, "small")[0] == 201
+            time.sleep(1.2)
+            before = held(d)[rid]
+            assert before["usage_bytes"] > 180 << 20, before
+            assert before["debt_bytes"] == (1 << 30) - before["usage_bytes"], before
+            move(outside.pid, group_of(max(pids_of(d))))
+            time.sleep(1.2)
+            in_full(d, rid)
+            assert d.call("GET", "/ready", fresh=True)[0] == 200
+    finally:
+        outside.kill()
+        outside.wait()
+
+
+def rewrite(d, pids, later=0):
+    path = d.home / "state" / "journal"
+    records = [json.loads(line[17:]) for line in path.read_text().splitlines()]
+    assert all(line[:16] == blake3(line[17:].encode())[:8].hex() for line in path.read_text().splitlines())
+    with path.open("a") as journal:
+        for rid, pid in pids.items():
+            kept = [r for r in records if r["t"] == "hold" and f"rsv-{r['id']:012x}" == rid][-1]
+            ticks = int(Path(f"/proc/{pid}/stat").read_text().rpartition(") ")[2].split()[19]) + later
+            text = json.dumps({**kept, "pid": pid, "ticks": ticks}, separators=(",", ":"))
+            journal.write(f"{blake3(text.encode())[:8].hex()} {text}\n")
+
+
+@both
+def two_groups_are_both_measured(port):
+    with groups(port, "a", "b") as (a, b), roomy(port) as d:
+        first, second = granted(reserve(d, "1GiB", "a", cgroup=a)), granted(reserve(d, "1GiB", "b", cgroup=b))
+        time.sleep(1.2)
+        assert all(held(d)[rid]["usage_bytes"] is not None for rid in (first, second)), held(d)
+
+
+@own
+def a_reused_pid_is_another_process(port):
+    job = eater(200)
+    try:
+        with roomy(port) as d:
+            old = granted(reserve(d, "1GiB"))
+            d.stop()
+            rewrite(d, {old: job.pid}, later=1)
+            d.start()
+            new = granted(reserve(d, "1GiB", "b", pid=job.pid))
+            time.sleep(1.2)
+            in_full(d, old)
+            assert held(d)[new]["usage_bytes"] > 190 << 20, held(d)
+    finally:
+        job.kill()
+        job.wait()
+
+
+THREADS = """
+    import threading, time
+    b = bytearray(b'x') * (200 << 20)
+    each = [threading.Thread(target=time.sleep, args=(120,)) for _ in range(4)]
+    for t in each: t.start()
+    print(*(t.native_id for t in each), flush=True)
+"""
+
+
+@own
+def a_thread_id_names_its_process(port):
+    with script(THREADS) as (job, tids), roomy(port) as d:
+        tids = [int(t) for t in tids]
+        for first in (job.pid, tids[0]):
+            rid = granted(reserve(d, "1GiB", pid=first))
+            assert held(d)[rid]["pid"] == job.pid, held(d)
+            for other in (job.pid, *tids):
+                refused_as_counted_twice(reserve(d, "1GiB", "b", pid=other))
+            plain = granted(reserve(d, "1GiB", "b"))
+            for other in (job.pid, tids[1]):
+                refused_as_counted_twice(d.call("POST", f"/reservations/{plain}/attribution", {"owner": "b", "pid": other}, fresh=True))
+            again = d.call("POST", f"/reservations/{rid}/attribution", {"owner": "a", "pid": tids[2]}, fresh=True)
+            assert again[0] == 200, again
+            time.sleep(1.2)
+            assert held(d)[rid]["usage_bytes"] > 190 << 20, held(d)
+            for name, owner in ((rid, "a"), (plain, "b")):
+                assert d.call("DELETE", f"/reservations/{name}", {"owner": owner}, fresh=True)[0] == 200
+        assert acquire(d, "small")[0] == 201
+        inside = max(pids_of(d))
+        move(job.pid, group_of(inside))
+        refused_as_counted_twice(reserve(d, "1GiB", pid=tids[0]))
+
+
+@own
+def a_journal_that_names_threads_is_not_believed(port):
+    with script(THREADS) as (job, tids), roomy(port) as d:
+        rids = [granted(reserve(d, "1GiB", owner)) for owner in "abc"]
+        plain = granted(reserve(d, "1GiB", "d"))
+        d.stop()
+        rewrite(d, dict(zip(rids, [job.pid, int(tids[0]), int(tids[1])])))
+        d.start()
+        time.sleep(1.2)
+        in_full(d, *rids, plain)
+        assert d.call("GET", "/ready", fresh=True)[0] == 200
+
+
+TWIN = """
+    import ctypes, signal, time
+    b = bytearray(b'x') * (200 << 20)
+    libc = ctypes.CDLL(None)
+    stack = ctypes.create_string_buffer(1 << 20)
+    top = (ctypes.addressof(stack) + (1 << 20)) & ~15
+    libc.clone.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+    print(libc.clone(ctypes.cast(libc.pause, ctypes.c_void_p), top, 0x100 | signal.SIGCHLD, None), flush=True)
+    time.sleep(120)
+"""
+
+
+@own
+def processes_that_share_their_memory_are_one_target(port):
+    fork = """
+        import os, time
+        b = bytearray(b'x') * (200 << 20)
+        child = os.fork()
+        if child: print(child, flush=True)
+        time.sleep(120)
+    """
+    for code, shared in ((TWIN, True), (fork, False)):
+        with script(code) as (job, (child,)):
+            try:
+                with roomy(port) as d:
+                    rid = granted(reserve(d, "1GiB", pid=job.pid))
+                    answer = reserve(d, "1GiB", "b", pid=int(child))
+                    if shared:
+                        refused_as_counted_twice(answer)
+                        assert acquire(d, "small")[0] == 201
+                        move(int(child), group_of(max(pids_of(d))))
+                        refused_as_counted_twice(reserve(d, "1GiB", "c", pid=job.pid))
+                        time.sleep(1.2)
+                        in_full(d, rid)
+                    else:
+                        both = (rid, granted(answer))
+                        time.sleep(1.2)
+                        total = sum(held(d)[one]["usage_bytes"] for one in both)
+                        assert 190 << 20 < total < 230 << 20, held(d)
+            finally:
+                os.kill(int(child), signal.SIGKILL)
+
+
+@own
+def a_process_whose_leader_has_ended_is_no_target(port):
+    code = """
+        import ctypes, platform, threading, time
+        t = threading.Thread(target=time.sleep, args=(120,))
+        t.start()
+        print(t.native_id, flush=True)
+        time.sleep(1)
+        ctypes.CDLL(None).syscall(93 if platform.machine() == 'aarch64' else 60, 0)
+    """
+    with script(code) as (job, (tid,)), roomy(port) as d:
+        rid = granted(reserve(d, "1GiB", pid=int(tid)))
+        time.sleep(2.5)
+        in_full(d, rid)
+        for name in (job.pid, int(tid)):
+            status, body = reserve(d, "1GiB", "b", pid=name)
+            assert (status, body["error"]["code"]) == (422, "invalid_reservation"), body
+
+
+MOVER = """
+    import os, sys, time
+    kept = os.fork()
+    if not kept: time.sleep(120)
+    print(kept, flush=True)
+    sys.stdin.readline()
+    b = bytearray(b'x') * (300 << 20)
+    print('ready', flush=True)
+    time.sleep(120)
+"""
+
+
+@own
+def a_group_and_a_process_that_left_it_are_not_both_measured(port):
+    with groups(port, "a", "b") as (a, b), script(MOVER) as (job, (kept,)):
+        try:
+            move(job.pid, a)
+            job.stdin.write("\n")
+            job.stdin.flush()
+            job.stdout.readline()
+            with roomy(port) as d:
+                rid = granted(reserve(d, "1GiB", cgroup=a))
+                refused_as_counted_twice(reserve(d, "1GiB", "b", pid=job.pid))
+                move(job.pid, b)
+                refused_as_counted_twice(reserve(d, "1GiB", "b", pid=job.pid))
+                plain = granted(reserve(d, "1GiB", "b"))
+                refused_as_counted_twice(d.call("POST", f"/reservations/{plain}/attribution", {"owner": "b", "pid": job.pid}, fresh=True))
+                time.sleep(1.2)
+                assert held(d)[rid]["usage_bytes"] > 290 << 20, held(d)
+                d.stop()
+                rewrite(d, {plain: job.pid})
+                d.start()
+                time.sleep(1.2)
+                in_full(d, rid, plain)
+                assert d.call("DELETE", f"/reservations/{rid}", {"owner": "a"}, fresh=True)[0] == 200
+                time.sleep(1.2)
+                assert held(d)[plain]["usage_bytes"] > 290 << 20, held(d)
+                refused_as_counted_twice(reserve(d, "1GiB", "c", cgroup=a))
+        finally:
+            os.kill(int(kept), signal.SIGKILL)
+
+
+@own
+def a_process_that_left_a_workload_is_not_credited_for_its_memory(port):
+    with groups(port, "b") as (b,), script(MOVER) as (job, (kept,)):
+        try:
+            home = group_of(job.pid)
+            with roomy(port, workload("wide", "1GiB")) as d:
+                assert acquire(d, "wide")[0] == 201
+                move(job.pid, group_of(max(pids_of(d))))
+                job.stdin.write("\n")
+                job.stdin.flush()
+                job.stdout.readline()
+                for target in (b, home):
+                    move(job.pid, target)
+                    rid = granted(reserve(d, "1GiB", pid=job.pid))
+                    time.sleep(2.5)
+                    used = d.call("GET", "/status", fresh=True)[1]["workloads"][0]["usage"]["host"]
+                    assert used > 290 << 20 and held(d)[rid]["usage_bytes"] < 16 << 20, (used, held(d))
+                    assert d.call("DELETE", f"/reservations/{rid}", {"owner": "a"}, fresh=True)[0] == 200
+        finally:
+            os.kill(int(kept), signal.SIGKILL)
+
+
+NAME = "a\u043c\u043e\u0434\u0435\u043b\u044c-\u0441\u0435\u0440\u0432\u0435\u0440"
+RENAME = f"import ctypes; ctypes.CDLL(None).prctl(15, {NAME.encode()!r}, 0, 0, 0)"
+
+
+def not_text(pid):
+    try:
+        Path(f"/proc/{pid}/comm").read_bytes().decode()
+    except UnicodeDecodeError:
+        return
+    raise AssertionError(f"the name of process {pid} is text")
+
+
+def measures_beside(d, pid):
+    rid = granted(reserve(d, "1GiB", "p", pid=pid))
+    time.sleep(1.2)
+    ready = d.call("GET", "/ready", fresh=True)
+    assert ready[0] == 200, ready
+    lease = acquire(d, "small")
+    assert lease[0] == 201, lease
+    granted(reserve(d, "64MiB", "q"))
+    assert held(d)[rid]["usage_bytes"] > 290 << 20, held(d)
+
+
+@own
+def a_workload_process_with_a_name_that_is_not_text(port):
+    code = f"""
+        import sys, time
+        {RENAME}
+        print("ready", flush=True)
+        time.sleep(120)
+    """
+    job = eater(300)
+    try:
+        with script(code) as (odd, _), roomy(port, workload("wide", "1GiB")) as d:
+            not_text(odd.pid)
+            assert acquire(d, "wide")[0] == 201
+            move(odd.pid, group_of(max(pids_of(d))))
+            measures_beside(d, job.pid)
+    finally:
+        job.kill()
+        job.wait()
+
+
+@own
+def a_workload_that_names_itself_so_that_it_is_not_text(port):
+    argv = json.dumps(["/usr/bin/python3", "-I", "-c", RENAME + "; import time; time.sleep(120)"])
+    job = eater(300)
+    try:
+        with roomy(port, workload("odd", "1GiB", argv=argv)) as d:
+            status, lease = acquire(d, "odd")
+            assert status == 201, lease
+            time.sleep(0.5)
+            inside = max(pids_of(d))
+            not_text(inside)
+            measures_beside(d, job.pid)
+            assert d.call("DELETE", f"/leases/{lease['lease']['lease_id']}", {"owner": "a"}, fresh=True)[0] == 200
+            for _ in range(60):
+                if not os.path.exists(f"/proc/{inside}"):
+                    break
+                time.sleep(0.1)
+            assert not os.path.exists(f"/proc/{inside}")
+            granted(reserve(d, "64MiB", "r"))
+    finally:
+        job.kill()
+        job.wait()
+
+
+@own
+def a_reserved_process_that_takes_a_name_that_is_not_text(port):
+    code = f"""
+        import sys, time
+        b = bytearray(b'x') * (300 << 20)
+        print("ready", flush=True)
+        sys.stdin.readline()
+        {RENAME}
+        print("named", flush=True)
+        time.sleep(120)
+    """
+    other = eater(100)
+    try:
+        with script(code) as (job, _), script(code) as (odd, _), roomy(port) as d:
+            rid = granted(reserve(d, "1GiB", "a", pid=job.pid))
+            for child in (job, odd):
+                child.stdin.write("\n")
+                child.stdin.flush()
+                child.stdout.readline()
+                not_text(child.pid)
+            time.sleep(1.2)
+            granted(reserve(d, "1GiB", "b", pid=other.pid))
+            named = granted(reserve(d, "1GiB", "c", pid=odd.pid))
+            time.sleep(1.2)
+            assert d.call("GET", "/ready", fresh=True)[0] == 200
+            assert all(held(d)[one]["usage_bytes"] > 290 << 20 for one in (rid, named)), held(d)
+    finally:
+        other.kill()
+        other.wait()
+
+
+FORKER = """
+    import os, sys, time
+    print('ready', flush=True)
+    sys.stdin.readline()
+    b = bytearray(b'x') * (300 << 20)
+    kids = []
+    for _ in range({count}):
+        kid = os.fork()
+        if not kid: time.sleep(120); os._exit(0)
+        kids.append(kid)
+    print(*kids, flush=True)
+    time.sleep(120)
+"""
+
+
+LATER = """
+    import sys, time
+    print('ready', flush=True)
+    sys.stdin.readline()
+    b = bytearray(b'x') * (300 << 20)
+    print('ready', flush=True)
+    time.sleep(120)
+"""
+
+
+def go(job):
+    job.stdin.write("\n")
+    job.stdin.flush()
+    return job.stdout.readline().split()
+
+
+def shown(d):
+    return d.call("GET", "/status", fresh=True)[1]["workloads"][0]["usage"]["host"]
+
+
+@own
+def a_child_forked_in_a_workload_that_leaves_is_not_counted_twice(port):
+    for count in (1, 4):
+        kids = []
+        try:
+            with groups(port, "b") as (b,), script(FORKER.replace("{count}", str(count))) as (parent, _), script(LATER) as (other, _), roomy(port, workload("wide", "1GiB")) as d:
+                move(other.pid, b)
+                go(other)
+                assert acquire(d, "wide")[0] == 201
+                move(parent.pid, group_of(max(pids_of(d))))
+                kids = [int(k) for k in go(parent)]
+                for kid in kids:
+                    move(kid, b)
+                rids = [granted(reserve(d, "1GiB", f"child{i}", pid=kid)) for i, kid in enumerate(kids)]
+                time.sleep(2.5)
+                assert shown(d) > 290 << 20 and sum(held(d)[rid]["usage_bytes"] for rid in rids) < 16 << 20, (shown(d), held(d))
+        finally:
+            for kid in kids:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(kid, signal.SIGKILL)
+
+
+@own
+def members_that_share_or_brought_their_memory_hide_nothing(port):
+    shares = FORKER.replace("{count}", "3")
+    for forks in (False, True):
+        kids = []
+        try:
+            with groups(port, "b") as (b,), script(shares if forks else LATER) as (member, _), script(LATER) as (job, _), script(LATER) as (other, _), roomy(port, workload("wide", "2GiB")) as d:
+                move(other.pid, b)
+                go(other)
+                if not forks:
+                    go(member)
+                assert acquire(d, "wide")[0] == 201
+                inside = group_of(max(pids_of(d)))
+                move(member.pid, inside)
+                if forks:
+                    kids = [int(k) for k in go(member)]
+                move(job.pid, inside)
+                go(job)
+                move(job.pid, b)
+                rid = granted(reserve(d, "1GiB", pid=job.pid))
+                time.sleep(2.5)
+                assert shown(d) > 290 << 20 and held(d)[rid]["usage_bytes"] < 16 << 20, (forks, shown(d), held(d))
+        finally:
+            for kid in kids:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(kid, signal.SIGKILL)
+
+
+@own
+def a_process_unrelated_to_a_small_workload_keeps_its_credit(port):
+    job = eater(300)
+    try:
+        with roomy(port) as d:
+            assert acquire(d, "small")[0] == 201
+            rid = granted(reserve(d, "1GiB", pid=job.pid))
+            time.sleep(1.2)
+            assert held(d)[rid]["usage_bytes"] > 280 << 20, held(d)
+    finally:
+        job.kill()
+        job.wait()
+
+
+@both
+def a_capacity_below_the_physical_memory(port):
+    argv = json.dumps(["/usr/bin/python3", "-I", "-c", "import time; b = bytearray(b'x') * (300 << 20); time.sleep(600)"])
+    job = eater(100)
+    try:
+        with Daemon(KIND, port, [workload("fat", "512MiB", argv=argv)], capacity=8 << 30, floor=1 << 30) as d:
+            assert acquire(d, "fat")[0] == 201
+            for _ in range(40):
+                time.sleep(0.25)
+                used = d.call("GET", "/status", fresh=True)[1]["workloads"][0]["usage"].get("host", 0)
+                if used > 290 << 20:
+                    break
+            assert used > 290 << 20, used
+            seen = pool(d)
+            assert seen["observed_available_bytes"] <= (8 << 30) - (290 << 20), seen
+            assert reserve(d, "1GiB", "b")[0] == 201
+            status, body = reserve(d, "1GiB", "c", pid=job.pid)
+            assert status == 201, body
+            time.sleep(1.2)
+            assert held(d)[body["reservation"]["reservation_id"]]["debt_bytes"] == 1 << 30, held(d)
+            assert d.call("GET", "/ready", fresh=True)[0] == 200
+    finally:
+        job.kill()
+        job.wait()
+
+
+LIMIT = 1 << 20
+
+
+def remembered(d):
+    state = d.call("GET", "/status", fresh=True)[1]
+    leases = sorted((x["lease_id"], x["owner"], x["state"], x["expires_at_ns"], x["idle_ttl_s"]) for x in state["leases"])
+    holds = sorted((h["reservation_id"], h["owner"], h["bytes"], h["label"], h["expires_at_ns"], h["pid"]) for h in state["reservations"])
+    return leases, holds, state["pools"][0]["headroom_bytes"]
+
+
+def compaction_at(case):
+    name, port = case
+    d = tight(port, "[policies.two]\npriority = -1\n", capacity=100 << 30)
+    try:
+        d.start()
+        journal = d.home / "state" / "journal"
+        size = lambda: journal.stat().st_size
+        filler = reserve(d, "1GiB", "filler", label="x" * 200, ttl_s=80000)[1]["reservation"]["reservation_id"]
+        lease = acquire(d, "two", "victim", idle_ttl_s=4000)[1]["lease"]["lease_id"]
+        soon = 9 if name == "drop, expired together" else 4000
+        hold = reserve(d, "1GiB", "victim", ttl_s=soon)[1]["reservation"]["reservation_id"]
+        twin = reserve(d, "1GiB", "victim", ttl_s=soon)[1]["reservation"]["reservation_id"]
+        step = 0
+        while LIMIT - size() > 1600:
+            was = size()
+            assert d.call("POST", f"/reservations/{filler}/renew", {"owner": "filler"})[0] == 200
+            step = size() - was
+        assert 300 < step < 600, step
+        stop = 18 + len('{"t":"stop","lease":}') + len(str(int(lease[6:], 16)))
+        room = 8 + (stop if name in ("end, released", "end, evicted") else 0)
+        bare = step - 200 - len('"filler"') + len('"tune"')
+        while (left := LIMIT - size() - room) > bare + 200:
+            if left > 2 * bare + 400:
+                assert reserve(d, "1GiB", "tune", label="y" * 200, ttl_s=80000)[0] == 201
+            else:
+                assert d.call("POST", f"/leases/{lease}/renew", {"owner": "victim"})[0] == 200
+        assert left > bare, (left, bare)
+        assert reserve(d, "1GiB", "tune", label="z" * (left - bare), ttl_s=80000)[0] == 201
+        near = LIMIT - size() - room
+        assert -4 <= near <= 6, (near, room)
+        full = size()
+        path = f"/leases/{lease}"
+        act = {
+            "grant, run": lambda: acquire(d, "two", "new")[0] == 201,
+            "keep": lambda: reserve(d, "1GiB", "new", label="new")[0] == 201,
+            "keep, attributed": lambda: d.call("POST", f"/reservations/{hold}/attribution", {"owner": "victim", "pid": os.getpid()})[0] == 200,
+            "keep, renewed": lambda: d.call("POST", f"/reservations/{hold}/renew", {"owner": "victim", "ttl_s": 5000})[0] == 200,
+            "renew": lambda: d.call("POST", path + "/renew", {"owner": "victim"})[0] == 200,
+            "stop": lambda: d.call("DELETE", path, {"owner": "victim"})[0] == 200,
+            "end, released": lambda: d.call("DELETE", path, {"owner": "victim"})[0] == 200,
+            "end, evicted": None,
+            "drop, released": lambda: d.call("DELETE", f"/reservations/{hold}", {"owner": "victim"})[0] == 200,
+            "drop, drained": lambda: d.call("POST", "/drain", {})[0] == 200,
+            "drop, expired together": lambda: not time.sleep(9.5),
+        }[name]
+        if name == "end, evicted":
+            spare = pool(d)["headroom_bytes"] - (1 << 30)
+            act = lambda: reserve(d, f"{(spare >> 30) + 1}GiB", "new")[1]["evicted"] != []
+        assert act(), name
+        assert size() < 65536 < full, (name, full, size())
+        before = remembered(d)
+        ids = {x[0] for part in before[:2] for x in part}
+        gone = {"stop": {lease}, "end, released": {lease}, "end, evicted": {lease}, "drop, released": {hold}, "drop, expired together": {hold, twin}, "drop, drained": {lease, hold, twin, filler}}.get(name, set())
+        assert not ids & gone and ({lease, hold, twin, filler} - gone) <= ids, (name, ids, gone)
+        assert all("}" in line and len(line) > 40 for line in journal.read_text().splitlines())
+        for number in range(3):
+            d.crash()
+            d.start()
+            after = remembered(d)
+            assert after == before, (name, number, before, after)
+    finally:
+        d.close()
+
+
+@own
+def compaction_at_every_commit_keeps_the_state(port):
+    names = ["grant, run", "keep", "keep, attributed", "keep, renewed", "renew", "stop", "end, released", "end, evicted", "drop, released", "drop, drained", "drop, expired together"]
+    with ThreadPoolExecutor(4) as runner:
+        list(runner.map(compaction_at, [(name, port + 40 + i) for i, name in enumerate(names)]))
+
+
+@own
+def a_failed_compaction_loses_nothing(port):
+    d = tight(port, capacity=100 << 30)
+    try:
+        d.start()
+        state = d.home / "state"
+        journal = state / "journal"
+        filler = reserve(d, "1GiB", "filler", label="x" * 200, ttl_s=80000)[1]["reservation"]["reservation_id"]
+        state.chmod(0o500)
+        while journal.stat().st_size <= LIMIT + 2000:
+            assert d.call("POST", f"/reservations/{filler}/renew", {"owner": "filler"})[0] == 200
+        assert reserve(d, "1GiB", "late")[0] == 201
+        before = remembered(d)
+        state.chmod(0o700)
+        d.crash()
+        d.start()
+        assert remembered(d) == before and journal.stat().st_size < 65536
+    finally:
+        (d.home / "state").chmod(0o700)
+        d.close()
+
+
+
+def launches(name, *argv):
+    return workload(name, "64MiB", argv=json.dumps(argv))
+
+
+def ending(d, lease, tries=100):
+    for _ in range(tries):
+        if d.call("GET", "/leases", fresh=True)[1] == []:
+            break
+        time.sleep(0.1)
+    found = [x for x in d.call("GET", "/status", fresh=True)[1]["endings"] if x["workload_id"].endswith(lease[6:])]
+    assert len(found) == 1, found
+    return found[0]
+
+
+ENDS = {
+    "clean": (["/usr/bin/sleep", "0.4"], ("completed", 0, None)),
+    "broken": (["/bin/sh", "-c", "sleep 0.4; exit 7"], ("failed", 7, None)),
+    "killed": (["/bin/sh", "-c", "sleep 0.4; kill -KILL $$"], ("failed", None, 9)),
+    "termed": (["/bin/sh", "-c", "sleep 0.4; kill -TERM $$"], ("failed", None, 15)),
+    "leaver": (["/bin/sh", "-c", "(sleep 1; exit 3) & sleep 0.4; exit 0"], ("completed", 0, None)),
+}
+
+
+@own
+def a_workload_that_ends_by_itself_shows_how(port):
+    with roomy(port, *(launches(name, *argv) for name, (argv, _) in ENDS.items())) as d:
+        leases = {name: acquire(d, name)[1]["lease"]["lease_id"] for name in ENDS}
+        for name, (_, (outcome, code, number)) in ENDS.items():
+            x = ending(d, leases[name])
+            assert (x["outcome"], x["reason"], x["exit_code"], x["signal"]) == (outcome, "exited", code, number), (name, x)
+        lease = acquire(d, "small")[1]["lease"]["lease_id"]
+        assert d.call("DELETE", f"/leases/{lease}", {"owner": "a"})[1]["state"] == "stopped"
+        x = ending(d, lease)
+        assert (x["outcome"], x["reason"], x["exit_code"], x["signal"]) == ("stopped", "owner", None, None), x
+
+
+def mcp_release(d, lease, owner="a", token=TOKEN):
+    clean = {k: v for k, v in os.environ.items() if "BALLAST" not in k}
+    env = {**clean, "BALLAST_URL": f"http://127.0.0.1:{d.port}", "BALLAST_TOKEN": token, "XDG_CONFIG_HOME": str(d.home)}
+    line = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "release_lease", "arguments": {"lease_id": lease, "owner": owner}}})
+    out = subprocess.run([BLOOD, "mcp"], input=line + "\n", env=env, capture_output=True, text=True, timeout=30, check=True)
+    result = json.loads(out.stdout)["result"]
+    return result["isError"], result["structuredContent"]
+
+
+@own
+def releasing_a_lease_that_exited_is_a_success(port):
+    with roomy(port, *(launches(name, *argv) for name, (argv, _) in ENDS.items())) as d:
+        for name in ("clean", "broken", "killed"):
+            lease = acquire(d, name)[1]["lease"]["lease_id"]
+            ending(d, lease)
+            outcome, code, number = ENDS[name][1]
+            for body in ({"owner": "a"}, {"owner": "a"}, {"owner": "a", "wait": False}):
+                status, seen = d.call("DELETE", f"/leases/{lease}", body)
+                assert status == 200, (status, seen)
+                wanted = {"lease_id": lease, "spec_name": name, "owner": "a", "state": "exited", "already_exited": True, "outcome": outcome, "reason": "exited", "exit_code": code, "signal": number}
+                assert {k: seen.get(k, "absent") for k in wanted} == wanted, seen
+            for _ in range(2):
+                assert mcp_release(d, lease) == (False, seen)
+            assert d.call("DELETE", f"/leases/{lease}", {"owner": "a"}, token=READ, fresh=True)[0] == 403
+            failed, refused = mcp_release(d, lease, token=READ)
+            assert failed and refused["error"]["code"] == "forbidden", refused
+            status, refused = d.call("DELETE", f"/leases/{lease}", {"owner": "b"})
+            assert (status, refused["error"]["code"]) == (409, "lease_owner_mismatch"), refused
+        for never in ("lease-0", "lease-00ffffffffff", "nonsense"):
+            status, refused = d.call("DELETE", f"/leases/{never}", {"owner": "a"})
+            assert (status, refused["error"]["code"]) == (404, "unknown_lease"), refused
+            failed, refused = mcp_release(d, never)
+            assert failed and refused["error"]["code"] == "unknown_lease", refused
+        lease = acquire(d, "small")[1]["lease"]["lease_id"]
+        assert d.call("DELETE", f"/leases/{lease}", {"owner": "a"})[1]["state"] == "stopped"
+        assert d.call("DELETE", f"/leases/{lease}", {"owner": "a"})[0] == 404
+
+
+@own
+def an_exit_the_daemon_has_not_noticed_yet_is_no_stop(port):
+    with roomy(port, *(launches(name, *argv) for name, (argv, _) in ENDS.items()), capacity=3 << 30) as d:
+        d.stop()
+        d.config.write_text(d.config.read_text().replace("sweep_interval_s = 0.5", "sweep_interval_s = 30.0"))
+        d.start()
+        for name in ("clean", "broken", "killed"):
+            lease = acquire(d, name)[1]["lease"]["lease_id"]
+            time.sleep(0.8)
+            assert (lease, "running") in [(x["lease_id"], x["state"]) for x in d.call("GET", "/leases")[1]]
+            status, seen = d.call("DELETE", f"/leases/{lease}", {"owner": "a"})
+            assert (status, seen["state"], seen["already_exited"], seen["exit_code"], seen["signal"]) == (200, "exited", True, *ENDS[name][1][1:]), seen
+        lease = acquire(d, "broken")[1]["lease"]["lease_id"]
+        time.sleep(0.8)
+        seen = d.call("DELETE", f"/leases/{lease}", {"owner": "a", "wait": False})[1]
+        assert (seen["state"], seen.get("already_exited"), seen.get("exit_code")) == ("exited", True, 7), seen
+        lease = acquire(d, "clean", ttl_s=0.7)[1]["lease"]["lease_id"]
+        x = ending(d, lease)
+        assert (x["outcome"], x["reason"], x["exit_code"]) == ("completed", "exited", 0), x
+        assert d.call("DELETE", f"/leases/{lease}", {"owner": "a"})[1]["exit_code"] == 0
+        lease = acquire(d, "clean")[1]["lease"]["lease_id"]
+        time.sleep(0.8)
+        status, seen = d.call("POST", "/drain", {})
+        assert (status, seen["stopped_workloads"], [r["lease_id"] for r in seen["released_leases"]]) == (200, [], [lease]), seen
+        x = ending(d, lease)
+        assert (x["outcome"], x["reason"], x["exit_code"], x["evicted_for"]) == ("completed", "exited", 0, None), x
+        lease = acquire(d, "clean")[1]["lease"]["lease_id"]
+        time.sleep(0.8)
+        status, seen = reserve(d, "2000MiB")
+        assert status == 201 and seen["evicted"] == [], (status, seen)
+        x = ending(d, lease)
+        assert (x["outcome"], x["reason"], x["exit_code"], x["retry_after_s"]) == ("completed", "exited", 0, None), x
+
+
+@own
+def an_adopted_workload_that_exits_is_not_called_a_success(port):
+    d = roomy(port, launches("later", "/usr/bin/sleep", "3"))
+    d.kill_mode = "process"
+    d.properties = ["-p", "Restart=always", "-p", "RestartSec=0.2"]
+    with d:
+        lease = acquire(d, "later")[1]["lease"]["lease_id"]
+        os.kill(d.pid, signal.SIGKILL)
+        time.sleep(0.3)
+        d.wait_ready()
+        assert [x["lease_id"] for x in d.call("GET", "/leases")[1]] == [lease]
+        x = ending(d, lease)
+        assert (x["outcome"], x["reason"], x["exit_code"], x["signal"]) == ("failed", "exited", None, None), x
+        status, seen = d.call("DELETE", f"/leases/{lease}", {"owner": "a"})
+        assert (status, seen["already_exited"], seen["exit_code"]) == (200, True, None), seen
+
+
+def term(d):
+    pid = d.pid
+    began = time.monotonic()
+    subprocess.run(["systemctl", "--user", "stop", d.unit], check=True)
+    took = time.monotonic() - began
+    time.sleep(0.3)
+    lines = subprocess.run(["journalctl", "--user", f"_PID={pid}", "-n", "50", "-o", "cat", "--no-pager"], capture_output=True, text=True).stdout.splitlines()
+    return lines, (d.home / "left").read_text().split(), took
+
+
+def sigterm_daemon(port, mode):
+    d = roomy(port, launches("tree", "/bin/sh", "-c", "sleep 600 & sleep 600"), launches("deaf", "/bin/sh", "-c", 'trap "" TERM; while :; do sleep 1; done'))
+    d.kill_mode = mode
+    d.properties = ["-p", f"ExecStopPost=/bin/sh -c 'echo $EXIT_CODE $EXIT_STATUS > {d.home}/left'"]
+    return d
+
+
+def stops_cleanly(port, mode):
+    d = sigterm_daemon(port, mode)
+    try:
+        d.start()
+        lines, left, _ = term(d)
+        assert left == ["exited", "0"] and "event=daemon.stop" in lines[-1], (left, lines)
+        d.start()
+        leases = [acquire(d, name)[1]["lease"]["lease_id"] for name in ("small", "tree", "deaf")]
+        kept = reserve(d, "1GiB")[1]["reservation"]["reservation_id"]
+        time.sleep(0.3)
+        running = pids_of(d)
+        assert len(running) >= 4, running
+        lines, left, took = term(d)
+        assert left == ["exited", "0"] and "event=daemon.stop" in lines[-1], (left, lines)
+        assert took < 8, took
+        assert not [p for p in running if Path(f"/proc/{p}").exists()]
+        for lease in leases:
+            assert sum("event=workload.released" in x and lease in x for x in lines) == 1, (lease, lines)
+        d.start()
+        state = d.call("GET", "/status")[1]
+        assert (state["leases"], state["recovery"]) == ([], []), state["recovery"]
+        assert [x["reservation_id"] for x in state["reservations"]] == [kept]
+    finally:
+        d.close()
+
+
+@own
+def a_sigterm_with_active_leases_stops_them_and_is_logged(port):
+    stops_cleanly(port, "process")
+
+
+@own
+def a_sigterm_to_the_whole_group_is_logged(port):
+    stops_cleanly(port, "control-group")
+
+
+@own
+def a_sigterm_after_a_recovery_is_logged(port):
+    d = sigterm_daemon(port, "control-group")
+    try:
+        d.start()
+        acquire(d, "small")
+        os.kill(d.pid, signal.SIGKILL)
+        time.sleep(0.5)
+        subprocess.run(["systemctl", "--user", "reset-failed", d.unit], capture_output=True)
+        d.start()
+        assert len(d.call("GET", "/status")[1]["recovery"]) == 1
+        acquire(d, "small")
+        time.sleep(0.7)
+        for task in Path(f"/proc/{d.pid}/task").iterdir():
+            held = next(x for x in (task / "status").read_text().splitlines() if x.startswith("SigBlk"))
+            assert int(held.split()[1], 16) >> signal.SIGTERM - 1 & 1, (task.name, held)
+        lines, left, _ = term(d)
+        assert left == ["exited", "0"] and "event=daemon.stop" in lines[-1], (left, lines)
+    finally:
+        d.close()
+
+
+@own
+def nobody_is_evicted_for_memory_that_an_exit_frees(port):
+    low, high, new = (workload(name, "1200MiB", argv=json.dumps(argv)) for name, argv in (("low", ENDS["clean"][0]), ("high", ["/usr/bin/sleep", "600"]), ("new", ["/usr/bin/sleep", "600"])))
+    d = roomy(port, low, high, new, "[policies.low]\npriority = -1\n", capacity=3 << 30, floor=256 << 20)
+    d.config.write_text(d.config.read_text().replace("sweep_interval_s = 0.5", "sweep_interval_s = 30.0"))
+    with d:
+        kept = acquire(d, "high")[1]["lease"]["lease_id"]
+        for ask in (lambda: reserve(d, "1200MiB"), lambda: acquire(d, "new", approved_victims=[])):
+            gone = acquire(d, "low")[1]["lease"]["lease_id"]
+            time.sleep(0.8)
+            planned = d.call("POST", "/plan", {"workload": "new"})[1]
+            assert planned["feasible"] and planned["victims"] == [], planned
+            gone = acquire(d, "low")[1]["lease"]["lease_id"]
+            time.sleep(0.8)
+            status, seen = ask()
+            assert status == 201 and seen["evicted"] == [], (status, seen)
+            assert kept in [x["lease_id"] for x in d.call("GET", "/leases")[1]]
+            assert d.call("DELETE", f"/leases/{gone}", {"owner": "a"})[1]["exit_code"] == 0
+            if "reservation" in seen:
+                assert d.call("DELETE", f"/reservations/{seen['reservation']['reservation_id']}", {"owner": "a"})[0] == 200
+
+
+@own
+def an_exit_that_frees_too_little_or_too_late_does_not_stop_an_eviction(port):
+    kept = Path(f"/dev/shm/bbtest-{port}")
+    pins = ["/bin/sh", "-c", f"head -c 20000000 /dev/zero > {kept}; sleep 0.4"]
+    specs = [workload("less", "200MiB", argv=json.dumps(pins)), workload("same", "1200MiB", argv=json.dumps(pins)), workload("victim", "1200MiB"), "[policies.victim]\npriority = -1\n"]
+    try:
+        for name, size, least, most in (("less", "1700MiB", 0, 3), ("same", "1200MiB", 3, 7)):
+            with roomy(port, *specs, capacity=3 << 30, floor=256 << 20, daemon="admission_timeout_s = 8.0\n") as d:
+                victim = acquire(d, "victim")[1]["lease"]["workload_id"]
+                assert acquire(d, name)[0] == 201
+                for _ in range(100):
+                    if [x["state"] for x in d.call("GET", "/leases")[1]] == ["running", "stopping"]:
+                        break
+                    time.sleep(0.02)
+                began = time.monotonic()
+                status, seen = reserve(d, size)
+                took = time.monotonic() - began
+                assert status == 201 and seen["evicted"] == [victim] and least <= took < most, (name, took, status, seen)
+            kept.unlink()
+    finally:
+        kept.unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def an_exit_beside(port, held, victims, *more, admission=8.0, victim=("/usr/bin/sleep", "600"), grace=2.0):
+    kept = Path(f"/dev/shm/bbtest-{port}")
+    pins = launches("gone", "/bin/sh", "-c", f"head -c 20000000 /dev/zero > {kept}; sleep 0.4").replace("64MiB", "600MiB")
+    specs = [pins, workload("next", "1200MiB"), *more]
+    for name in victims:
+        specs += [workload(name, "800MiB", argv=json.dumps(victim)).replace("stop_grace_s = 2.0", f"stop_grace_s = {grace}"), f"[policies.{name}]\npriority = -1\n"]
+    try:
+        with roomy(port, *specs, capacity=3 << 30, floor=256 << 20, daemon=f"admission_timeout_s = {admission}\n") as d:
+            assert reserve(d, held, "base")[0] == 201
+            wids = [acquire(d, name)[1]["lease"]["workload_id"] for name in victims]
+            assert acquire(d, "gone")[0] == 201
+            for _ in range(200):
+                if any(x["state"] == "stopping" for x in d.call("GET", "/leases")[1]):
+                    break
+                time.sleep(0.01)
+            assert [x["state"] for x in d.call("GET", "/leases")[1]].count("stopping") == 1
+            yield d, wids, kept
+    finally:
+        kept.unlink(missing_ok=True)
+
+
+@own
+def an_exit_that_never_frees_its_memory_is_made_up_for(port):
+    with an_exit_beside(port, "600MiB", ["one", "two"]) as (d, wids, _):
+        began = time.monotonic()
+        status, seen = reserve(d, "1200MiB")
+        took = time.monotonic() - began
+        assert status == 201 and sorted(seen["evicted"]) == sorted(wids) and 3 < took < 7.5, (took, status, seen)
+
+
+@own
+def nobody_is_evicted_in_vain_on_the_strength_of_an_exit(port):
+    with an_exit_beside(port, "1400MiB", ["one"]) as (d, wids, _):
+        status, seen = reserve(d, "1200MiB")
+        assert status == 409, (status, seen)
+        assert wids[0] in [x["workload_id"] for x in d.call("GET", "/leases")[1]]
+
+
+@own
+def a_request_that_waited_for_an_exit_may_still_evict(port):
+    with an_exit_beside(port, "1400MiB", ["one"]) as (d, wids, kept), ThreadPoolExecutor(1) as runner:
+        waiting = runner.submit(reserve, d, "1200MiB")
+        time.sleep(0.8)
+        one = {x["workload_id"]: x for x in d.call("GET", "/leases")[1]}.get(wids[0])
+        assert one and not waiting.done() and one["state"] == "running" and one["pid"] in pids_of(d), one
+        assert f"workload_id={wids[0]} reason=" not in d.log(), d.log()
+        kept.unlink()
+        status, seen = waiting.result()
+        assert status == 201 and seen["evicted"] == wids, (status, seen)
+
+
+@own
+def an_unapproved_victim_saves_the_approved_one(port):
+    with an_exit_beside(port, "600MiB", ["one", "two"]) as (d, wids, _):
+        planned = d.call("POST", "/plan", {"workload": "next"})[1]
+        assert planned["feasible"] and planned["victims"] == wids[:1], planned
+        status, seen = acquire(d, "next", approved_victims=planned["victims"])
+        assert (status, seen["error"]["code"]) == (409, "eviction_not_approved"), (status, seen)
+        assert set(wids) <= {x["workload_id"] for x in d.call("GET", "/leases")[1]}
+
+
+@own
+def a_request_is_not_refused_for_its_own_eviction(port):
+    big = launches("fat", sys.executable, "-c", "import time; time.sleep(0.3); b = bytearray(350 << 20); b[::4096] = b'x' * len(b[::4096]); time.sleep(600)").replace("64MiB", "100MiB")
+    with an_exit_beside(port, "400MiB", ["own", "two"], big, "[policies.fat]\npriority = 5\nevictable = false\n") as (d, wids, _):
+        assert acquire(d, "fat")[0] == 201
+        time.sleep(1.2)
+        status, seen = acquire(d, "own")
+        assert status == 201 and sorted(seen["evicted"]) == sorted(wids), (status, seen)
+
+
+@own
+def what_an_exit_frees_is_not_called_evictable(port):
+    with an_exit_beside(port, "2000MiB", []) as (d, _, _):
+        status, seen = d.call("POST", "/plan", {"workload": "next"})
+        assert status == 200 and not seen["feasible"] and seen["victims"] == [], seen
+        assert "evictable 0, already being freed 629145600" in seen["summary"], seen["summary"]
+
+
+@own
+def nobody_is_evicted_after_the_wait_is_over(port):
+    with roomy(port, workload("victim", "2000MiB"), "[policies.victim]\npriority = -1\n", capacity=3 << 30, daemon="admission_timeout_s = 10.0\n") as d, ThreadPoolExecutor(1) as runner:
+        lease = acquire(d, "victim")[1]["lease"]["lease_id"]
+        first = runner.submit(reserve, d, "1500MiB", "b", wait_s=0.4, evict=False)
+        time.sleep(0.03)
+        status, seen = reserve(d, "1500MiB", "c", wait_s=0.3)
+        assert first.result()[0] == 409
+        assert (status, seen.get("error", {}).get("code")) == (409, "insufficient_memory"), (status, seen)
+        assert [x["lease_id"] for x in d.call("GET", "/leases")[1]] == [lease]
+
+
+@own
+def a_shutdown_logs_an_exit_as_an_exit(port):
+    d = sigterm_daemon(port, "process")
+    d.config.write_text(d.config.read_text().replace("sweep_interval_s = 0.5", "sweep_interval_s = 30.0") + launches("broken", *ENDS["broken"][0]))
+    try:
+        d.start()
+        over, live = (acquire(d, name)[1]["lease"]["lease_id"] for name in ("broken", "small"))
+        time.sleep(0.8)
+        lines, left, took = term(d)
+        assert left == ["exited", "0"] and "event=daemon.stop" in lines[-1] and took < 4, (took, left, lines)
+        ends = {lease: next(x for x in lines if "event=workload.released" in x and lease in x) for lease in (over, live)}
+        assert ends[over].endswith("reason=exited exit_code=7") and ends[live].endswith("reason=shutdown"), ends
+    finally:
+        d.close()
+
+
+@own
+def an_expired_wait_is_not_revived_by_an_exit(port):
+    gone = launches("gone", "/usr/bin/sleep", "0.4").replace("64MiB", "600MiB")
+    with roomy(port, gone, workload("victim", "800MiB"), "[policies.gone]\nevictable = false\n", capacity=3 << 30, floor=256 << 20, daemon="admission_timeout_s = 4.0\n") as d:
+        assert reserve(d, "1400MiB")[0] == 201
+        victim = acquire(d, "victim")[1]["lease"]["lease_id"]
+        assert acquire(d, "gone")[0] == 201
+        status, seen = reserve(d, "1200MiB", "b", wait_s=0.32)
+        assert (status, seen.get("error", {}).get("code")) == (409, "insufficient_memory"), (status, seen)
+        assert (victim, "running") in [(x["lease_id"], x["state"]) for x in d.call("GET", "/leases")[1]]
+
+
+@own
+def a_wait_in_the_queue_is_over_when_it_says(port):
+    with an_exit_beside(port, "8MiB", ["one", "two"]) as (d, wids, _), ThreadPoolExecutor(1) as runner:
+        first = runner.submit(reserve, d, "1200MiB", "b")
+        time.sleep(0.1)
+        began = time.monotonic()
+        status, seen = reserve(d, "800MiB", "c", wait_s=0.4)
+        took = time.monotonic() - began
+        assert (status, seen.get("error", {}).get("code")) == (409, "insufficient_memory") and took < 1, (took, status, seen)
+        status, seen = first.result()
+        assert status == 201 and seen["evicted"] == wids[:1], (status, seen)
+        assert (wids[1], "running") in [(x["workload_id"], x["state"]) for x in d.call("GET", "/leases")[1]]
+
+
+@own
+def waiting_for_an_exit_leaves_time_to_stop_the_victims(port):
+    deaf = ("/bin/sh", "-c", 'trap "" TERM; while :; do sleep 1; done')
+    with an_exit_beside(port, "600MiB", ["one", "two"], admission=7.5, victim=deaf, grace=4.0) as (d, wids, _):
+        status, seen = reserve(d, "1200MiB")
+        assert status == 201 and sorted(seen["evicted"]) == sorted(wids), (status, seen)
+
+
+@own
+def waiting_for_an_exit_leaves_time_for_either_choice(port):
+    slow = workload("slow", "700MiB", argv=json.dumps(["/bin/sh", "-c", 'trap "" TERM; while :; do sleep 1; done'])).replace("stop_grace_s = 2.0", "stop_grace_s = 5.0")
+    fast = workload("fast", "1300MiB").replace("stop_grace_s = 2.0", "stop_grace_s = 0.5")
+    kept = Path(f"/dev/shm/bbtest-{port}")
+    pins = launches("gone", "/bin/sh", "-c", f"head -c 20000000 /dev/zero > {kept}; sleep 0.4").replace("64MiB", "600MiB")
+    ranks = "[policies.slow]\npriority = -2\n[policies.fast]\npriority = -1\n"
+    try:
+        with roomy(port, slow, fast, pins, ranks, capacity=3 << 30, floor=256 << 20, daemon="admission_timeout_s = 7.5\n") as d, ThreadPoolExecutor(1) as runner:
+            fast = [acquire(d, name)[1]["lease"]["workload_id"] for name in ("slow", "fast", "gone")][1]
+            time.sleep(1.2)
+            assert [x["state"] for x in d.call("GET", "/leases")[1]].count("stopping") == 1
+            waiting = runner.submit(reserve, d, "1450MiB")
+            time.sleep(3)
+            kept.unlink()
+            status, seen = waiting.result()
+            assert status == 201 and seen["evicted"] == [fast], (status, seen)
+    finally:
+        kept.unlink(missing_ok=True)
+
+
+@own
+def waiting_for_several_exits_leaves_time_for_any_choice(port):
+    kept = [Path(f"/dev/shm/bbtest-{port}-{i}") for i in range(2)]
+    specs = [launches(f"gone{i}", "/bin/sh", "-c", f"head -c 20000000 /dev/zero > {path}; sleep 0.4").replace("64MiB", "550MiB") for i, path in enumerate(kept)]
+    deaf = json.dumps(["/bin/sh", "-c", 'trap "" TERM; while :; do sleep 1; done'])
+    for rank, (name, size, grace, how) in enumerate((("tiny", 400, 0.5, {}), ("slow", 900, 5.0, {"argv": deaf}), ("big", 1500, 0.5, {}))):
+        specs += [workload(name, f"{size}MiB", **how).replace("stop_grace_s = 2.0", f"stop_grace_s = {grace}"), f"[policies.{name}]\npriority = {rank - 3}\n"]
+    try:
+        with roomy(port, *specs, capacity=4 << 30, floor=128 << 20, daemon="admission_timeout_s = 7.5\n") as d, ThreadPoolExecutor(1) as runner:
+            wids = [acquire(d, name)[1]["lease"]["workload_id"] for name in ("tiny", "slow", "big", "gone0", "gone1")]
+            time.sleep(1.2)
+            assert [x["state"] for x in d.call("GET", "/leases")[1]].count("stopping") == 2
+            waiting = runner.submit(reserve, d, "1480MiB")
+            time.sleep(3)
+            kept[0].unlink()
+            status, seen = waiting.result()
+            assert status == 201 and wids[1] not in seen["evicted"], (status, seen)
+    finally:
+        for path in kept:
+            path.unlink(missing_ok=True)
+
+
+@own
+def nothing_is_granted_after_the_wait_is_over(port):
+    with roomy(port, capacity=3 << 30) as d, ThreadPoolExecutor(1) as runner:
+        assert reserve(d, "1500MiB", ttl_s=0.6)[0] == 201
+        waiting = runner.submit(reserve, d, "1500MiB", "b", wait_s=0.3)
+        time.sleep(0.1)
+        pid = int(subprocess.run(["systemctl", "--user", "show", "-p", "MainPID", "--value", d.unit], capture_output=True, text=True, check=True).stdout)
+        os.kill(pid, signal.SIGSTOP)
+        time.sleep(0.7)
+        os.kill(pid, signal.SIGCONT)
+        status, seen = waiting.result()
+        assert (status, seen.get("error", {}).get("code")) == (409, "insufficient_memory"), (status, seen)
+        assert d.call("GET", "/reservations")[1] == []
+        assert reserve(d, "1500MiB", ttl_s=0.1)[0] == 201
+        assert reserve(d, "1500MiB", "b", wait_s=0.2)[0] == 201
+
+
+@own
+def a_forbidden_eviction_does_not_cut_the_wait_short(port):
+    with an_exit_beside(port, "600MiB", ["one"], admission=4.0) as (d, wids, kept), ThreadPoolExecutor(1) as runner:
+        waiting = runner.submit(acquire, d, "next", approved_victims=[])
+        time.sleep(0.15)
+        kept.unlink()
+        status, seen = waiting.result()
+        assert status == 201 and seen["evicted"] == [], (status, seen)
+        assert wids[0] in [x["workload_id"] for x in d.call("GET", "/leases")[1]]
+
+
+@own
+def frequent_plans_do_not_hide_an_exit(port):
+    with roomy(port, launches("quick", "/usr/bin/sleep", "0.3")) as d:
+        wid = acquire(d, "quick")[1]["lease"]["workload_id"]
+        for _ in range(25):
+            assert d.call("POST", "/plan", {"workload": "small"}, token=READ, fresh=True)[0] == 200
+            time.sleep(0.12)
+        assert f"workload_id={wid} reason=exited" in d.log(), d.log()
+
+
+@own
+def a_short_admission_timeout_still_evicts(port):
+    with an_exit_beside(port, "600MiB", ["one", "two"], admission=0.2) as (d, wids, _):
+        status, seen = reserve(d, "1200MiB")
+        log = d.log()
+        assert all(f"workload_id={wid} reason=evicted" in log for wid in wids), (status, seen, log)
+
+
+@own
+def a_release_does_not_wait_for_the_memory_of_an_exit(port):
+    with an_exit_beside(port, "8MiB", []) as (d, _, kept):
+        lease, owed = d.call("GET", "/leases")[1][0]["lease_id"], pool(d)["debt_bytes"]
+        began = time.monotonic()
+        for _ in range(2):
+            status, seen = d.call("DELETE", f"/leases/{lease}", {"owner": "a"})
+            assert (status, seen["state"], seen["already_exited"], seen["exit_code"], seen["outcome"]) == (200, "exited", True, 0, "completed"), seen
+            assert mcp_release(d, lease) == (False, seen)
+        assert time.monotonic() - began < 2
+        assert d.call("DELETE", f"/leases/{lease}", {"owner": "b"})[0] == 409
+        assert d.call("DELETE", f"/leases/{lease}", {"owner": "a"}, token=READ, fresh=True)[0] == 403
+        assert len(d.call("GET", "/leases")[1]) == 1 and pool(d)["debt_bytes"] > owed - (64 << 20)
+        kept.unlink()
+        assert ending(d, lease)["exit_code"] == 0
+        assert d.call("DELETE", f"/leases/{lease}", {"owner": "a"})[1] == seen
+
+
+@own
+def a_dry_run_changes_nothing(port):
+    d = roomy(port, launches("quick", "/usr/bin/sleep", "0.3").replace("64MiB", "1200MiB"), capacity=3 << 30)
+    d.config.write_text(d.config.read_text().replace("sweep_interval_s = 0.5", "sweep_interval_s = 30.0"))
+    with d:
+        lease = acquire(d, "quick")[1]["lease"]["lease_id"]
+        time.sleep(0.8)
+        before = (d.home / "state" / "journal").read_bytes()
+        planned = d.call("POST", "/plan", {"workload": "quick"}, token=READ, fresh=True)[1]
+        time.sleep(0.3)
+        assert planned["feasible"] and planned["victims"] == [], planned
+        assert (d.home / "state" / "journal").read_bytes() == before
+        assert [(x["lease_id"], x["state"]) for x in d.call("GET", "/leases")[1]] == [(lease, "running")]
+
+
+@own
+def a_victim_that_ends_first_is_not_listed_as_evicted(port):
+    d = roomy(port, capacity=3 << 30)
+    pipe, over, told = (d.home / name for name in ("pipe", "over", "told"))
+    os.mkfifo(pipe)
+    specs = [launches("first", "/bin/sh", "-c", f"trap 'echo go > {pipe}; exit 0' TERM; sleep 600 & wait"),
+             launches("last", "/bin/sh", "-c", f"trap 'echo > {told}; exit 0' TERM; read x < {pipe}; echo > {over}; exit 7")]
+    ranks = "[policies.first]\npriority = -3\n[policies.small]\npriority = -2\n[policies.last]\npriority = -1\n"
+    d.config.write_text(d.config.read_text() + "".join(specs) + ranks)
+    with d:
+        first, *_, last = [acquire(d, name)[1]["lease"] for name in ("first", *["small"] * 30, "last")]
+        time.sleep(0.3)
+        status, seen = reserve(d, "2040MiB")
+        assert over.exists() and not told.exists(), "the last victim was told to stop"
+        assert status == 201 and first["workload_id"] in seen["evicted"] and len(seen["evicted"]) == 31, (status, seen)
+        assert last["workload_id"] not in seen["evicted"], seen
+        x = ending(d, last["lease_id"])
+        assert (x["outcome"], x["reason"], x["exit_code"]) == ("failed", "exited", 7), x
+
+
+@own
+def an_ending_adds_nothing_to_the_journal(port):
+    with roomy(port, launches("broken", *ENDS["broken"][0])) as d:
+        lease = acquire(d, "broken")[1]["lease"]["lease_id"]
+        assert ending(d, lease)["exit_code"] == 7
+        number = int(lease[6:], 16)
+        records = [json.loads(line[17:]) for line in (d.home / "state" / "journal").read_text().splitlines()]
+        assert records[-2:] == [{"t": "stop", "lease": number}, {"t": "end", "lease": number}], records
+        d.stop()
+        d.start()
+        assert d.call("DELETE", f"/leases/{lease}", {"owner": "a"})[0] == 404
+
+
+@own
+def other_endings_have_no_exit_code(port):
+    with roomy(port, launches("none", "/nonexistent/program"), "[policies.small]\npriority = -1\n", capacity=3 << 30) as d:
+        assert acquire(d, "none")[0] == 502
+        time.sleep(0.5)
+        gone = acquire(d, "small")[1]["lease"]["lease_id"]
+        status, body = reserve(d, "2000MiB")
+        assert status == 201 and body["evicted"], (status, body)
+        seen = {x["spec_name"]: (x["outcome"], x["reason"], x["exit_code"], x["signal"]) for x in d.call("GET", "/status")[1]["endings"]}
+        assert seen == {"none": ("failed", "start_failed", None, None), "small": ("evicted", "evicted", None, None)}, seen
+        assert d.call("DELETE", f"/leases/{gone}", {"owner": "a"})[0] == 410
+        d.call("DELETE", f"/reservations/{body['reservation']['reservation_id']}", {"owner": "a"})
+        lease = acquire(d, "small")[1]["lease"]["lease_id"]
+        assert d.call("POST", "/drain", {})[0] == 200
+        x = ending(d, lease)
+        assert (x["outcome"], x["reason"], x["exit_code"], x["signal"]) == ("evicted", "drain", None, None), x
+
+
+@own
+def old_endings_are_forgotten(port):
+    with roomy(port, launches("quick", "/usr/bin/sleep", "0.1")) as d:
+        leases = [acquire(d, "quick")[1]["lease"]["lease_id"]]
+        ending(d, leases[0])
+        leases += [acquire(d, "quick")[1]["lease"]["lease_id"] for _ in range(256)]
+        for _ in range(100):
+            if d.call("GET", "/leases")[1] == []:
+                break
+            time.sleep(0.1)
+        seen = [d.call("DELETE", f"/leases/{x}", {"owner": "a"})[0] for x in leases]
+        assert seen == [404] + [200] * 256, seen
+
+
+@own
+def a_first_process_that_ended_is_no_zombie(port):
+    with roomy(port, launches("wrapper", "/bin/sh", "-c", "sleep 600 & sleep 0.4")) as d:
+        pid = acquire(d, "wrapper")[1]["lease"]["pid"]
+        time.sleep(1.5)
+        assert not Path(f"/proc/{pid}").exists() and len(d.call("GET", "/leases")[1]) == 1
+
+
+@own
+def a_shutdown_answers_who_waits_and_keeps_reservations(port):
+    d = roomy(port, launches("deaf", "/bin/sh", "-c", 'trap "" TERM; while :; do sleep 1; done'), capacity=3 << 30)
+    try:
+        for name in (None, "deaf"):
+            d.start()
+            kept = [reserve(d, "1900MiB")[1]["reservation"]["reservation_id"]] if name is None else kept
+            if name:
+                assert acquire(d, name)[0] == 201
+                time.sleep(0.3)
+            with ThreadPoolExecutor(1) as runner:
+                waiting = runner.submit(reserve, d, "1500MiB", "b", wait_s=30, evict=False)
+                time.sleep(0.3)
+                os.kill(d.pid, signal.SIGINT if name else signal.SIGTERM)
+                if name:
+                    time.sleep(0.3)
+                    status, body = d.call("POST", "/drain", {}, fresh=True)
+                    assert (status, body["error"]["code"]) == (503, "shutting_down"), body
+                status, body = waiting.result()
+                assert (status, body["error"]["code"]) == (503, "shutting_down"), body
+            for _ in range(100):
+                if not Path(f"/proc/{d.pid}").exists():
+                    break
+                time.sleep(0.05)
+            d.stop()
+            d.start()
+            assert [x["reservation_id"] for x in d.call("GET", "/reservations")[1]] == kept
+            d.stop()
+    finally:
+        d.close()
+
+
+def attempt(item):
+    number, test = item
+    try:
+        test(PORT + number)
+        return True, f"ok    {test.__name__}"
+    except (AssertionError, OSError, KeyError, SystemExit, subprocess.SubprocessError, http.client.HTTPException) as exc:
+        return False, f"FAIL  {test.__name__}: {type(exc).__name__} {str(exc)[:700]}"
+
+
+if __name__ == "__main__":
+    names = sys.argv[2:]
+    tests = [t for t in BOTH + (OWN if KIND == "blood" else []) if not names or t.__name__ in names]
+    with ThreadPoolExecutor(6) as runner:
+        results = list(runner.map(attempt, enumerate(tests)))
+    for _, line in results:
+        print(line)
+    good = sum(ok for ok, _ in results)
+    print(f"{KIND}: {good} of {len(results)} behaviour tests passed")
+    sys.exit(0 if good == len(results) else 1)
