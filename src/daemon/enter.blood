@@ -6,7 +6,26 @@ extern service EnterSys {
     fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open";
 }
 
-const F_DUPFD_CLOEXEC: i32 = 1030
+/// Given instead of a cgroup file on macOS: the helper waits until the daemon has written down who it is.
+pub const GATE: str = "-"
+
+priv fn dupfd_cloexec() -> i32 {
+    if ballast.host.is_macos() { 67 } else { 1030 }
+}
+
+/// `O_WRONLY | O_CLOEXEC` on Linux. On macOS the file becomes standard input as well, so there it is `O_RDWR`.
+priv fn null_flags() -> i32 {
+    if ballast.host.is_macos() { 16777218 } else { 524289 }
+}
+
+/// One byte opens the gate. The end of the file means that the daemon is gone.
+priv fn is_opened() -> bool needs { std.sys.Fs } {
+    let gate = std.os.from_raw(0)
+    let got = std.bytes.Bytes.with_capacity(1)
+    let count = std.sys.Fs.read_some(gate, mut got) ?? 0
+    let _ = std.os.into_raw(move gate)
+    count == 1
+}
 
 priv fn say(fd: i32, text: str) needs { std.sys.Fs } {
     let f = std.os.from_raw(fd)
@@ -15,21 +34,26 @@ priv fn say(fd: i32, text: str) needs { std.sys.Fs } {
 }
 
 pub fn enter(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys, EnterSys } {
-    let report = EnterSys.dup_from(1, F_DUPFD_CLOEXEC, 3)
-    let null = EnterSys.open(c"/dev/null", 524289)
+    let report = EnterSys.dup_from(1, dupfd_cloexec(), 3)
+    let null = EnterSys.open(c"/dev/null", null_flags())
     if report < 0 || null < 0 { return 127 }
     let _ = EnterSys.dup_onto(null, 1)
     if args.len() < 4 || args[2] != "--" {
         say(report, "usage")
         return 127
     }
-    try {
-        ballast.host.put(args[1], "0")?
-    } catch {
-        ballast.host.ProbeError { .. } => {
-            say(report, "scope")
-            return 127
-        },
+    if args[1] == GATE {
+        if !is_opened() { return 127 }
+        let _ = EnterSys.dup_onto(null, 0)
+    } else {
+        try {
+            ballast.host.put(args[1], "0")?
+        } catch {
+            ballast.host.ProbeError { .. } => {
+                say(report, "scope")
+                return 127
+            },
+        }
     }
     let argv: Vec<str> = []
     for i in 3..args.len() { argv.push(args[i].clone()) }

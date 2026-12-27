@@ -85,3 +85,98 @@ jobs:
         run: |
           python3 spec/mutants.py | tee mutants.log
           grep -q '^59 of 59 mutants caught$' mutants.log
+
+  linux-daemon:
+    name: Real daemon on Linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clang lld
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/$archive"
+          echo "${BLOOD_SHA256}  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar xzf "$archive" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: |
+          blood pkg fetch
+          mkdir -p build
+          blood build ballast.main -o build/ballastd-blood
+          blood build ballast.spec.main -o build/spec
+
+      - name: Start a systemd user manager
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+
+      - name: Live checks over HTTP and MCP
+        run: python3 tests/smoke.py 18099
+
+      - name: Conformance
+        run: python3 tests/conformance.py blood 2 18101
+
+      - name: Behaviour
+        run: python3 tests/behaviour.py blood
+
+  macos:
+    name: Blood check, tests, build, proofs and real daemon on macOS arm64
+    runs-on: macos-15
+    env:
+      BLOOD_MACOS_SHA256: "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          test "$(uname -m)" = arm64
+          clang --version
+          archive="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/$archive"
+          echo "${BLOOD_MACOS_SHA256}  $archive" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar xzf "$archive" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/blood/blood" --version
+
+      - name: Fetch locked packages
+        run: blood pkg fetch
+
+      - name: Check
+        run: blood check
+
+      - name: Unit tests
+        run: |
+          blood test 2>&1 | tee unit.log
+          grep -Eq '^ok listed=[0-9]+ picked=[0-9]+ executed=[0-9]+ passed=[1-9][0-9]* failed=0 skipped=0 refused=0$' unit.log
+
+      - name: Build
+        run: |
+          mkdir -p build
+          blood build ballast.main -o build/ballastd-blood
+          file build/ballastd-blood | grep -q 'Mach-O 64-bit executable arm64'
+          ./build/ballastd-blood --version
+
+      - name: Model checking
+        run: |
+          sh spec/run.sh | tee spec.log
+          test "$(grep -c '^PROVED ' spec.log)" -eq 61
+          test -z "$(grep -v -e '^PROVED ' -e '^VIOLATED | queue | .* | without ' spec.log | grep -v '^ok: built ')"
+
+      - name: Live checks over HTTP and MCP
+        run: python3 tests/smoke.py 18099
+
+      - name: Conformance
+        run: python3 tests/conformance.py blood 2 18101
+
+      - name: Behaviour
+        run: python3 tests/behaviour.py blood

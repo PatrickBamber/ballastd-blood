@@ -72,6 +72,12 @@ It has no forked children, which share pages, and no lag in the counters. `tests
 
 Without the clock, the holders or the second look, the checker shows a run in which somebody waits forever. `spec/run.sh` prints these as VIOLATED.
 
+## Platforms
+
+The proofs and the mutants are about code that has no I/O and is the same on every platform. They run on Linux and on macOS with the same result.
+The parsers of `vm_stat` and `sysctl`, the choice of the lowest estimate and the rule that tells a process group from a later one with its id are unit tests over fixed text and
+fixed facts, so they run on Linux too. `tests/smoke.py` and `tests/behaviour.py` put the real daemon through its steps on either system.
+
 ## What this does not show
 
 - The models are small: two workloads and a reservation, two identifiers and five ticks, four clients and two places, two grants, a reservation and two crashes. A proof covers all states of that model, not every number.

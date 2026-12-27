@@ -196,7 +196,9 @@ pub fn new_unit() -> str needs { std.sys.Random } {
     out
 }
 
+/// Nothing where there is no systemd, as on macOS: then the reservation names the process of the command itself.
 pub fn scope_prefix(unit: str) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Random } {
+    if ballast.host.is_macos() { return .None }
     for literal in [true, false] {
         let base = ["systemd-run", "--user", "--scope", "--quiet", "--collect"].to_vec()
         if literal { base.push("--expand-environment=no") }
