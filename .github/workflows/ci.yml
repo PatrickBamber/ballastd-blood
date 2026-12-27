@@ -49,11 +49,9 @@ jobs:
           tar xzf "$archive" -C "$home/.blood/toolchains/v${BLOOD_VERSION}"
           ln -sfn "toolchains/v${BLOOD_VERSION}" "$home/.blood/default"
           ln -sfn ../default/blood "$home/.blood/bin/blood"
-          {
-            echo "HOME=$home"
-            echo "BLOOD_HOME=$home/.blood"
-            echo "$home/.blood/bin"
-          } >> "$GITHUB_ENV"
+          echo "HOME=$home" >> "$GITHUB_ENV"
+          echo "BLOOD_HOME=$home/.blood" >> "$GITHUB_ENV"
+          echo "$home/.blood/bin" >> "$GITHUB_PATH"
           "$home/.blood/bin/blood" --version
 
       - name: Fetch locked packages
