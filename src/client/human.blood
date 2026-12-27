@@ -1,0 +1,153 @@
+namespace ballast.client
+
+const RESERVED_NOTE: str = "note: headroom is a conservative admission bound; unattributed reservations are held in full on top of what their jobs already took from available"
+
+priv fn size_of(v: std.json.Value, key: str) -> str {
+    if member(v, key).as_i64() is .Some(n) { ballast.text.gib(n) } else { "-" }
+}
+
+priv fn whole(x: f64) -> str {
+    let out = ""
+    out.push_f64(x, 0)
+    out
+}
+
+priv fn tenth(x: f64) -> str {
+    let out = ""
+    out.push_f64(x, 1)
+    out
+}
+
+priv fn number(v: std.json.Value, key: str) -> f64 {
+    member(v, key).as_f64() ?? 0.0
+}
+
+priv fn minutes(s: f64) -> str {
+    if s < 120.0 { "${whole(s)} s" } else { "${whole(s / 60.0)} min" }
+}
+
+priv fn truth(v: std.json.Value, key: str) -> bool {
+    member(v, key).as_bool() ?? false
+}
+
+priv fn known(v: std.json.Value, key: str) -> bool {
+    !member(v, key).is_null()
+}
+
+priv fn python_bool(v: std.json.Value, key: str) -> str {
+    if truth(v, key) { "True" } else { "False" }
+}
+
+priv fn holds_in_full(p: std.json.Value) -> bool {
+    if known(p, "unattributed_reserved_bytes") { number(p, "unattributed_reserved_bytes") > 0.0 } else { number(p, "reserved_bytes") > 0.0 }
+}
+
+pub fn padded(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn pool_line(p: std.json.Value) -> str {
+    let out = "  ${padded(text_of(p, "pool"), 14)} ${padded(text_of(p, "kind"), 8)} available=${size_of(p, "observed_available_bytes")} floor=${size_of(p, "floor_bytes")} debt=${size_of(p, "debt_bytes")} reserved=${size_of(p, "reserved_bytes")} headroom=${size_of(p, "headroom_bytes")} admissible=${size_of(p, "admissible_bytes")}"
+    if number(p, "reserved_bytes") > 0.0 {
+        let owed = if known(p, "reservation_debt_bytes") { size_of(p, "reservation_debt_bytes") } else { size_of(p, "reserved_bytes") }
+        out.push(" reservation_debt=$owed")
+    }
+    if holds_in_full(p) { out.push(" observed_headroom=${size_of(p, "observed_headroom_bytes")}") }
+    if known(p, "level") { out.push(" level=${text_of(p, "level")}") }
+    if number(p, "settling_bytes") > 0.0 { out.push(" settling=${size_of(p, "settling_bytes")}") }
+    let swap = member(p, "swap")
+    if swap.is_object() {
+        out.push("\n    swap: ${size_of(swap, "used_bytes")} of ${size_of(swap, "total_bytes")} in use")
+        if known(swap, "in_bytes_per_s") {
+            out.push(", in ${tenth(number(swap, "in_bytes_per_s") / 1048576.0)} MiB/s, out ${tenth(number(swap, "out_bytes_per_s") / 1048576.0)} MiB/s")
+        }
+    }
+    out
+}
+
+priv fn attribution_text(r: std.json.Value) -> str {
+    let kind = member(r, "attribution").as_str() ?? "unattributed"
+    if kind == "unattributed" { return "UNATTRIBUTED (held in full)" }
+    let place = if kind == "cgroup" { text_of(r, "cgroup") } else { text_of(r, "pid") }
+    if !known(r, "usage_bytes") { return "$kind=$place not measured (held in full)" }
+    "$kind=$place used=${size_of(r, "usage_bytes")} still_held=${size_of(r, "debt_bytes")}"
+}
+
+priv fn reservation_line(r: std.json.Value) -> str {
+    let label = if known(r, "label") { " label='${text_of(r, "label")}'" } else { "" }
+    "${padded(text_of(r, "reservation_id"), 18)} ${padded(text_of(r, "pool"), 10)} ${size_of(r, "bytes")} owner=${text_of(r, "owner")} expires_in=${whole(number(r, "expires_in_s"))}s$label ${attribution_text(r)}"
+}
+
+priv fn evicted_line(e: std.json.Value) -> str {
+    let cause = member(e, "evicted_for")
+    let whom = if known(cause, "id") { "${text_of(cause, "kind")} ${text_of(cause, "id")}" } else { "other work" }
+    let after = number(e, "retry_after_s")
+    let up = after.to_u64()
+    let wait = if known(e, "retry_after_s") { "; retry after ${if up.to_f64() < after { up + 1 } else { up }}s, or once it fits" } else { "" }
+    "evicted: ${text_of(e, "workload_id")} was stopped to free memory for $whom, ${whole(number(e, "age_s"))}s ago$wait"
+}
+
+priv fn workload_lines(w: std.json.Value, mut out: Vec<str>) {
+    let charges: Vec<str> = []
+    let all = member(w, "charges")
+    for d in keys_of(all) { charges.push("$d=${size_of(all, d)}") }
+    out.push("  ${padded(text_of(w, "workload_id"), 30)} ${padded(text_of(w, "state"), 9)} owner=${text_of(w, "owner")} ${joined(charges, ", ")}")
+    if known(w, "readiness") { out.push("    readiness: ${text_of(w, "readiness")}") }
+    if known(w, "starting_for_s") {
+        let usual = if known(w, "typical_start_s") { ", usually ${minutes(number(w, "typical_start_s"))}" } else { "" }
+        out.push("    starting for ${minutes(number(w, "starting_for_s"))}$usual")
+    }
+    let memory = member(w, "memory")
+    let parts: Vec<str> = []
+    if known(memory, "gpu_bytes") { parts.push("gpu=${size_of(memory, "gpu_bytes")}") }
+    if known(memory, "host_bytes") { parts.push("host=${size_of(memory, "host_bytes")}") }
+    if known(memory, "kv_cache_bytes") { parts.push("kv_cache_reserved=${size_of(memory, "kv_cache_bytes")}") }
+    if parts.len() > 0 { out.push("    memory: ${joined(parts, " ")}") }
+}
+
+pub fn status_text(d: std.json.Value) -> str {
+    let out: Vec<str> = []
+    out.push("ballastd ${text_of(d, "version")} driver=${text_of(d, "driver")} generation=${text_of(d, "generation")}")
+    out.push("pools:")
+    let full = false
+    for p in items_of(d, "pools") {
+        out.push(pool_line(p))
+        if holds_in_full(p) { full = true }
+    }
+    if full { out.push("  $RESERVED_NOTE") }
+    if known(d, "measurement_problem") { out.push("  GPU memory not fully measured: ${text_of(d, "measurement_problem")}") }
+    let workloads = items_of(d, "workloads")
+    out.push("workloads: ${workloads.len()}")
+    for w in workloads { workload_lines(w, mut out) }
+    let leases = items_of(d, "leases")
+    out.push("leases: ${leases.len()}")
+    for l in leases {
+        let until = if known(l, "expires_in_s") { "${whole(number(l, "expires_in_s"))}s" } else { "never" }
+        out.push("  ${padded(text_of(l, "lease_id"), 24)} ${padded(text_of(l, "workload_id"), 30)} owner=${text_of(l, "owner")} expires_in=$until")
+    }
+    for e in items_of(d, "endings") {
+        if text_of(e, "reason") == "evicted" { out.push("  ${evicted_line(e)}") }
+    }
+    let holds = items_of(d, "reservations")
+    out.push("reservations: ${holds.len()}")
+    for r in holds { out.push("  ${reservation_line(r)}") }
+    let psi = member(d, "psi")
+    if truth(psi, "enabled") {
+        let limit = if known(psi, "some_limit") { " starts_stop_at=${text_of(psi, "some_limit")}" } else { "" }
+        out.push("psi: some.avg10=${text_of(psi, "some_avg10")} full.avg10=${text_of(psi, "full_avg10")} thrashing=${python_bool(psi, "thrashing")}$limit")
+    } else {
+        out.push("psi: guard disabled")
+    }
+    if known(psi, "level") { out.push("memory pressure: ${text_of(psi, "level")} (${text_of(psi, "available_percent")}% available)") }
+    let seen = if known(d, "last_sweep_age_s") { "${tenth(number(d, "last_sweep_age_s"))}s ago (${text_of(d, "last_sweep_at")})" } else { "never" }
+    if known(d, "last_sweep_error") {
+        out.push("SWEEP FAILING: ${text_of(d, "last_sweep_error")}; figures above were observed $seen")
+    } else if truth(d, "sweep_stale") {
+        out.push("SWEEP STALE: figures above were observed $seen")
+    }
+    let odd = member(d, "inconsistent")
+    if !odd.is_null() && odd.as_bool() != .Some(false) { out.push("INCONSISTENT: ${text_of(d, "inconsistent")}") }
+    joined(out, "\n")
+}

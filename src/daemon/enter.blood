@@ -1,0 +1,46 @@
+namespace ballast.daemon
+
+extern service EnterSys {
+    fn dup_from(fd: i32, cmd: i32, least: i32) -> i32 = "fcntl";
+    fn dup_onto(from: i32, to: i32) -> i32 = "dup2";
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open";
+}
+
+const F_DUPFD_CLOEXEC: i32 = 1030
+
+priv fn say(fd: i32, text: str) needs { std.sys.Fs } {
+    let f = std.os.from_raw(fd)
+    std.sys.Fs.write_all(f, text) ?? ()
+    let _ = std.os.into_raw(move f)
+}
+
+pub fn enter(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys, EnterSys } {
+    let report = EnterSys.dup_from(1, F_DUPFD_CLOEXEC, 3)
+    let null = EnterSys.open(c"/dev/null", 524289)
+    if report < 0 || null < 0 { return 127 }
+    let _ = EnterSys.dup_onto(null, 1)
+    if args.len() < 4 || args[2] != "--" {
+        say(report, "usage")
+        return 127
+    }
+    try {
+        ballast.host.put(args[1], "0")?
+    } catch {
+        ballast.host.ProbeError { .. } => {
+            say(report, "scope")
+            return 127
+        },
+    }
+    let argv: Vec<str> = []
+    for i in 3..args.len() { argv.push(args[i].clone()) }
+    let env = std.sys.Env.snapshot()
+    if argv[0].contains("/") {
+        std.sys.exec_replace(argv[0], argv, env) ?? ()
+    } else {
+        for dir in (env.get("PATH") ?? "/bin:/usr/bin").split(":") {
+            if dir.len() > 0 { std.sys.exec_replace("$dir/${argv[0]}", argv, env) ?? () }
+        }
+    }
+    say(report, "exec")
+    127
+}

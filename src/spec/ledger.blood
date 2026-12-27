@@ -1,0 +1,270 @@
+namespace ballast.spec
+
+@derive(Eq, Hash)
+pub struct Ledger { rule: str = "", capacity: Vec<u64>, charges: Vec<Vec<u64>>, hold: u64 = 2, hold_pool: u64 = 0, squeeze: u64 = 2 }
+
+@derive(Eq, Hash)
+pub struct LedgerState {
+    core: ballast.core.Core
+    base: Vec<u64>
+    uses: Vec<u64>
+    hold_use: u64 = 0
+    scoped: bool = false
+    seen_base: Vec<u64>
+    seen_uses: Vec<u64>
+    seen_hold: u64 = 0
+    seen_scoped: bool = false
+    left: u64 = 0
+    freed: Vec<u64>
+    unsafe_grant: bool = false
+    unsafe_start: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+pub enum LedgerAction {
+    Admit { who: u64 }
+    Start { who: u64 }
+    Started { who: u64 }
+    Stop { who: u64 }
+    Gone { who: u64 }
+    Allocate { who: u64 }
+    Sweep
+    Squeeze
+    Reserve
+    Attribute
+    HoldAllocate
+    Unreserve
+}
+
+priv fn low(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn high(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+priv fn taken(m: Ledger, uses: Vec<u64>, who: u64, pool: u64) -> u64 {
+    let c = m.charges[who][pool]
+    if c == 0 { 0 } else { low(uses[who], c + 1) }
+}
+
+priv fn physical(m: Ledger, s: LedgerState, pool: u64) -> u64 {
+    let sum: u64 = 0
+    for i in 0..m.charges.len() { sum += taken(m, s.uses, i, pool) }
+    if pool == m.hold_pool { sum += s.hold_use }
+    sum
+}
+
+priv fn possible(m: Ledger, s: LedgerState) -> bool {
+    for p in 0..m.capacity.len() {
+        if physical(m, s, p) > s.base[p] { return false }
+    }
+    true
+}
+
+pub fn Ledger.budget(m: Ledger, s: LedgerState, pool: u64) -> i64 {
+    let left = s.seen_base[pool].to_i64()
+    for j in s.core.jobs {
+        let who = j.lease - 1
+        left -= high(m.charges[who][pool], taken(m, s.seen_uses, who, pool)).to_i64()
+    }
+    if pool == m.hold_pool {
+        left -= s.left.to_i64()
+        if s.core.holds.len() > 0 {
+            left -= (if s.seen_scoped { high(m.hold, s.seen_hold) } else { m.hold + s.seen_hold }).to_i64()
+        }
+    }
+    left
+}
+
+priv fn short_of_floor(m: Ledger, s: LedgerState, need: Vec<u64>) -> bool {
+    for p in 0..need.len() {
+        if need[p] > 0 && m.budget(s, p) < s.core.pools[p].floor.to_i64() { return true }
+    }
+    false
+}
+
+priv fn hold_need(m: Ledger) -> Vec<u64> {
+    let need: Vec<u64> = []
+    for p in 0..m.capacity.len() { need.push(if p == m.hold_pool { m.hold } else { 0 }) }
+    need
+}
+
+priv fn zeros(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..n { out.push(0) }
+    out
+}
+
+pub fn Ledger.reading(m: Ledger, s: LedgerState) -> ballast.core.Reading {
+    let available: Vec<u64> = []
+    for p in 0..m.capacity.len() { available.push(s.base[p] - physical(m, s, p)) }
+    let jobs: Vec<ballast.core.JobReading> = []
+    for j in s.core.jobs {
+        let used: Vec<u64> = []
+        for p in 0..m.capacity.len() { used.push(taken(m, s.uses, j.lease - 1, p)) }
+        jobs.push(ballast.core.JobReading { lease: j.lease, used, measured: true })
+    }
+    let holds: Vec<ballast.core.HoldReading> = []
+    for h in s.core.holds { holds.push(ballast.core.HoldReading { id: h.id, used: if s.scoped { .Some(s.hold_use) } else { .None } }) }
+    ballast.core.Reading { generation: s.core.generation + 1, taken_at: 1, available, jobs, holds }
+}
+
+priv fn phase_of(s: LedgerState, who: u64) -> Option<ballast.core.Phase> {
+    if s.core.job_at(who + 1) is .Some(at) { .Some(s.core.jobs[at].phase) } else { .None }
+}
+
+impl verify.Model<LedgerState, LedgerAction> for Ledger {
+    fn init(m: Self, mut out: Vec<LedgerState>) {
+        let pools: Vec<ballast.core.Pool> = []
+        for c in m.capacity { pools.push(ballast.core.Pool { capacity: c, floor: 1, available: c }) }
+        out.push(LedgerState {
+            core: ballast.core.Core { pools, generation: 1, observed_at: 1 }
+            base: m.capacity.clone()
+            uses: zeros(m.charges.len())
+            seen_base: m.capacity.clone()
+            seen_uses: zeros(m.charges.len())
+            freed: zeros(m.capacity.len())
+        })
+    }
+
+    fn actions(m: Self, s: LedgerState, mut out: Vec<LedgerAction>) {
+        for i in 0..m.charges.len() {
+            out.push(.Admit(i))
+            out.push(.Start(i))
+            out.push(.Started(i))
+            out.push(.Stop(i))
+            out.push(.Gone(i))
+            out.push(.Allocate(i))
+        }
+        out.push(.Sweep)
+        out.push(.Squeeze)
+        out.push(.Reserve)
+        out.push(.Attribute)
+        out.push(.HoldAllocate)
+        out.push(.Unreserve)
+    }
+
+    fn step(m: Self, s: LedgerState, a: LedgerAction) -> Option<LedgerState> {
+        let n = s.clone()
+        n.unsafe_grant = false
+        n.unsafe_start = false
+        try {
+            match a {
+                .Admit { who } => {
+                    if phase_of(s, who) is .Some(_) { return .None }
+                    let job = ballast.core.Job { lease: who + 1, owner: "a", phase: .Reserved, charge: m.charges[who].clone(), used: zeros(m.capacity.len()), armed: 0, renewed: 0 }
+                    n.core.grant_job(who + 1, job)?
+                    n.unsafe_grant = short_of_floor(m, n, m.charges[who])
+                },
+                .Start { who } => {
+                    n.core.start_job(who + 1)?
+                    n.unsafe_start = short_of_floor(m, n, m.charges[who])
+                },
+                .Started { who } => n.core.job_started(who + 1)?,
+                .Stop { who } => {
+                    let phase = phase_of(s, who)
+                    if phase is .None || phase == .Some(ballast.core.Phase.Stopping) { return .None }
+                    n.core.stop_job(who + 1)?
+                },
+                .Gone { who } => {
+                    n.core.job_gone(who + 1, 2)?
+                    for p in 0..m.capacity.len() { n.freed[p] += taken(m, s.seen_uses, who, p) }
+                    n.uses[who] = 0
+                    n.seen_uses[who] = 0
+                },
+                .Allocate { who } => {
+                    let phase = phase_of(s, who)
+                    if phase is .None || phase == .Some(ballast.core.Phase.Reserved) { return .None }
+                    n.uses[who] = (s.uses[who] + 1) % 4
+                    if !possible(m, n) { return .None }
+                },
+                .Sweep => {
+                    n.core.sweep(m.reading(s))?
+                    n.core.generation = 1
+                    n.core.observed_at = 1
+                    n.seen_base = s.base.clone()
+                    n.seen_uses = s.uses.clone()
+                    n.seen_hold = s.hold_use
+                    n.seen_scoped = s.scoped
+                    n.left = 0
+                    n.freed = zeros(m.capacity.len())
+                },
+                .Squeeze => {
+                    n.base[0] = if s.base[0] == m.capacity[0] { m.capacity[0] - m.squeeze } else { m.capacity[0] }
+                    if !possible(m, n) { return .None }
+                },
+                .Reserve => {
+                    if s.core.holds.len() > 0 { return .None }
+                    n.core.grant_hold(9, ballast.core.Hold { id: 9, owner: "a", pool: m.hold_pool, bytes: m.hold, ttl: 1, renewed: 0 })?
+                    n.unsafe_grant = short_of_floor(m, n, hold_need(m))
+                },
+                .Attribute => {
+                    if s.core.holds.len() == 0 || s.scoped { return .None }
+                    n.scoped = true
+                },
+                .HoldAllocate => {
+                    if s.core.holds.len() == 0 { return .None }
+                    n.hold_use = (s.hold_use + 1) % (m.hold + 2)
+                    if !possible(m, n) { return .None }
+                },
+                .Unreserve => {
+                    let _ = n.core.release_hold(9, "a")?
+                    n.left = s.left + s.seen_hold
+                    n.hold_use = 0
+                    n.seen_hold = 0
+                    n.scoped = false
+                    n.seen_scoped = false
+                },
+            }
+        } catch {
+            _ => return .None,
+        }
+        .Some(n)
+    }
+
+    fn check(m: Self, s: LedgerState, mut broken: Vec<verify.FailureId>) {
+        let exact = true
+        let credit = true
+        let booked = true
+        let alone = true
+        for p in 0..m.capacity.len() {
+            if s.core.headroom(p) != m.budget(s, p) { exact = false }
+            if s.core.pools[p].credit != s.freed[p] { credit = false }
+            let sum: u64 = 0
+            let starting: u64 = 0
+            for j in s.core.jobs {
+                sum += m.charges[j.lease - 1][p]
+                if j.phase == ballast.core.Phase.Starting && m.charges[j.lease - 1][p] > 0 { starting += 1 }
+            }
+            if p == m.hold_pool && s.core.holds.len() > 0 { sum += m.hold }
+            if sum + s.core.pools[p].floor > m.capacity[p] { booked = false }
+            if starting > 1 { alone = false }
+        }
+        judge(m.rule, "ChargedOnce", exact, mut broken)
+        judge(m.rule, "CreditOnlyWhatIsGone", credit, mut broken)
+        judge(m.rule, "NoOverbooking", booked, mut broken)
+        judge(m.rule, "OneStartPerPool", alone, mut broken)
+        judge(m.rule, "NeverAdmitBelowFloor", !s.unsafe_grant, mut broken)
+        judge(m.rule, "NeverStartBelowFloor", !s.unsafe_start, mut broken)
+    }
+}
+
+pub fn judge(rule: str, name: str, holds: bool, mut broken: Vec<verify.FailureId>) {
+    if !holds && (rule.len() == 0 || rule == name) { broken.push(verify.FailureId.invariant("check", verify.FailureKind.Custom(name.clone()))) }
+}
+
+impl verify.Named<LedgerAction> for Ledger {
+    fn action_name(m: Self, a: LedgerAction) -> str {
+        match a {
+            .Admit { who } => "admit $who",
+            .Start { who } => "start $who",
+            .Started { who } => "started $who",
+            .Stop { who } => "stop $who",
+            .Gone { who } => "gone $who",
+            .Allocate { who } => "allocate $who",
+            .Sweep => "sweep",
+            .Squeeze => "squeeze",
+            .Reserve => "reserve",
+            .Attribute => "attribute",
+            .HoldAllocate => "hold allocates",
+            .Unreserve => "unreserve",
+        }
+    }
+}

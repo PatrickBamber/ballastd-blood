@@ -1,0 +1,209 @@
+namespace ballast.spec
+
+@derive(Eq, Hash)
+pub struct Line { rule: str = "", limit: u64 = 2, needs: Vec<Vec<u64>>, patience: u64 = 2, drains: bool = true, impatient: bool = true }
+
+@derive(Copy, Eq, Hash)
+pub enum Seat { Away, Waiting, Holding }
+
+@derive(Eq, Hash)
+pub struct LineState {
+    core: ballast.core.Core
+    seats: Vec<Seat>
+    order: Vec<u64> = []
+    draining: bool = false
+    jumped: bool = false
+    drained_in: bool = false
+    stale: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+pub enum LineAction {
+    Ask { who: u64 }
+    Pump { who: u64 }
+    Release { who: u64 }
+    Tick
+    Expire
+    Drain
+    Reopen
+}
+
+@derive(Copy, Eq, Hash)
+pub enum LineProperty { Waits { who: u64 }, Answered { who: u64 }, Served { who: u64 } }
+
+@derive(Copy, Eq, Hash)
+pub enum LineLaw { Clock, Expiry, Pumps { who: u64 }, Leaves { who: u64 } }
+
+priv fn shared(a: Vec<u64>, b: Vec<u64>) -> bool {
+    for p in 0..a.len() {
+        if a[p] > 0 && b[p] > 0 { return true }
+    }
+    false
+}
+
+priv fn sit(m: Line, mut n: LineState, who: u64) fails { ballast.core.Refusal } {
+    for w in n.order {
+        if w == who { break }
+        if shared(m.needs[w], m.needs[who]) { n.jumped = true }
+    }
+    n.drained_in = n.draining
+    let id = who + 1
+    n.core.grant_job(id, ballast.core.Job { lease: id, owner: "a", phase: .Reserved, charge: m.needs[who].clone(), used: [0, 0], armed: 0, renewed: 0 })?
+    n.order.retain({ w => w != who })
+    n.seats[who] = .Holding
+}
+
+impl verify.Model<LineState, LineAction> for Line {
+    fn init(m: Self, mut out: Vec<LineState>) {
+        let seats: Vec<Seat> = []
+        for _ in m.needs { seats.push(.Away) }
+        out.push(LineState { core: ballast.core.Core { pools: [ballast.core.Pool { capacity: 3, floor: 1, available: 3 }, ballast.core.Pool { capacity: 2, floor: 1, available: 2 }], queue_limit: m.limit }, seats })
+    }
+
+    fn actions(m: Self, s: LineState, mut out: Vec<LineAction>) {
+        for i in 0..m.needs.len() {
+            if s.seats[i] == Seat.Away { out.push(.Ask(i)) }
+            if s.seats[i] == Seat.Waiting { out.push(.Pump(i)) }
+            if s.seats[i] == Seat.Holding { out.push(.Release(i)) }
+        }
+        if m.impatient {
+            out.push(.Tick)
+            out.push(.Expire)
+        }
+        if m.drains { out.push(if s.draining { .Reopen } else { .Drain }) }
+    }
+
+    fn step(m: Self, s: LineState, a: LineAction) -> Option<LineState> {
+        let n = s.clone()
+        n.jumped = false
+        n.drained_in = false
+        n.stale = false
+        try {
+            match a {
+                .Ask { who } => {
+                    let fits = try { n.core.admissible(who + 1, m.needs[who])?; true } catch { _ => false }
+                    if fits {
+                        sit(m, mut n, who)?
+                    } else {
+                        n.core.enqueue(ballast.core.Ticket { id: who + 1, need: m.needs[who].clone(), deadline: m.patience })?
+                        n.seats[who] = .Waiting
+                        n.order.push(who)
+                    }
+                },
+                .Pump { who } => sit(m, mut n, who)?,
+                .Release { who } => {
+                    n.core.release_job(who + 1, "a")?
+                    n.core.job_gone(who + 1, 0)?
+                    n.seats[who] = .Away
+                },
+                .Tick => {
+                    let moved = false
+                    for i in 0..n.core.queue.len() {
+                        if n.core.queue[i].deadline > 0 {
+                            n.core.queue[i].deadline -= 1
+                            moved = true
+                        }
+                    }
+                    if !moved { return .None }
+                },
+                .Expire => {
+                    let out = n.core.expired_tickets(0)
+                    let due = false
+                    for t in s.core.queue { if t.deadline == 0 { due = true } }
+                    if !due && out.len() == 0 { return .None }
+                    for id in out {
+                        n.core.dequeue(id)
+                        let who = id - 1
+                        n.order.retain({ w => w != who })
+                        n.seats[who] = .Away
+                    }
+                    for t in n.core.queue {
+                        if t.deadline == 0 { n.stale = true }
+                    }
+                },
+                .Drain => {
+                    n.draining = true
+                    n.core.draining = true
+                },
+                .Reopen => {
+                    n.draining = false
+                    n.core.draining = false
+                },
+            }
+        } catch {
+            _ => return .None,
+        }
+        .Some(n)
+    }
+
+    fn check(m: Self, s: LineState, mut broken: Vec<verify.FailureId>) {
+        let same = s.core.queue.len() == s.order.len()
+        for i in 0..s.order.len() {
+            if same && s.core.queue[i].id != s.order[i] + 1 { same = false }
+        }
+        judge(m.rule, "BoundedQueue", s.core.queue.len() <= m.limit, mut broken)
+        judge(m.rule, "QueueIsTheWaiters", same, mut broken)
+        judge(m.rule, "NobodyJumpsTheQueue", !s.jumped, mut broken)
+        judge(m.rule, "NoAdmissionWhileDraining", !s.drained_in, mut broken)
+        judge(m.rule, "NoWaitPastDeadline", !s.stale, mut broken)
+    }
+}
+
+impl verify.Named<LineAction> for Line {
+    fn action_name(m: Self, a: LineAction) -> str {
+        match a {
+            .Ask { who } => "ask $who",
+            .Pump { who } => "pump $who",
+            .Release { who } => "release $who",
+            .Tick => "tick",
+            .Expire => "expire",
+            .Drain => "drain",
+            .Reopen => "reopen",
+        }
+    }
+}
+
+impl verify.Temporal<LineState, LineAction, LineProperty, LineLaw> for Line {
+    fn holds(m: Self, p: LineProperty, s: LineState) -> bool {
+        match p {
+            .Waits { who } => s.seats[who] == Seat.Waiting,
+            .Answered { who } => s.seats[who] != Seat.Waiting,
+            .Served { who } => s.seats[who] == Seat.Holding,
+        }
+    }
+
+    fn law(m: Self, a: LineAction) -> Option<LineLaw> {
+        match a {
+            .Tick => .Some(.Clock),
+            .Expire => .Some(.Expiry),
+            .Pump { who } => .Some(.Pumps(who)),
+            .Release { who } => .Some(.Leaves(who)),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(m: Self, law: LineLaw) -> u8 {
+        match law {
+            .Clock => 0,
+            .Expiry => 1,
+            .Pumps { who } => 2 + who.to_u8(),
+            .Leaves { who } => 10 + who.to_u8(),
+        }
+    }
+
+    fn properties(m: Self, mut props: Vec<verify.Property<LineProperty>>, mut fair: Vec<verify.Fairness<LineLaw>>) {
+        for i in 0..m.needs.len() {
+            if m.impatient {
+                props.push(.LeadsTo { trigger: .Waits(i), response: .Answered(i) })
+            } else {
+                props.push(.LeadsTo { trigger: .Waits(i), response: .Served(i) })
+                if m.rule != "without fair pumps" { fair.push(.Weak(.Pumps(i))) }
+                if m.rule != "without fair holders" { fair.push(.Weak(.Leaves(i))) }
+            }
+        }
+        if m.impatient {
+            if m.rule != "without a fair clock" { fair.push(.Weak(.Clock)) }
+            fair.push(.Weak(.Expiry))
+        }
+    }
+}

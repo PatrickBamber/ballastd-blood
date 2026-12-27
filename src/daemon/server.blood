@@ -1,0 +1,229 @@
+namespace ballast.daemon
+
+pub const LISTENER: u64 = 1
+pub const SIGNALS: u64 = 2
+pub const FIRST_CONN: u64 = 16
+pub const MAX_CONNS: u64 = 256
+pub const HEAD_TIME: u64 = 10000000000
+pub const IDLE_TIME: u64 = 75000000000
+
+pub struct Conn {
+    id: u64
+    fd: i32
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    parked: bool = false
+    closing: bool = false
+    gone: bool = false
+    last: u64
+    writes: bool = false
+}
+
+pub struct Server {
+    engine: Engine
+    tokens: Tokens
+    conns: Vec<Conn> = []
+    next: u64 = 16
+    stopping: bool = false
+}
+
+priv fn drop_fd(fd: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+}
+
+priv fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let next: Option<i32> = try {
+            .Some(std.os.into_raw(std.sys.Net.accept_nonblocking(l)?))
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        let .Some(fd) = next else { break }
+        let watched = s.conns.len() < MAX_CONNS
+        if watched {
+            watched = try {
+                std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: s.next }, std.sys.Interest.of(.Readable))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        if !watched {
+            drop_fd(fd)
+            continue
+        }
+        s.conns.push(Conn { id: s.next, fd, inbox: std.bytes.Bytes.with_capacity(1024), outbox: std.bytes.Bytes.with_capacity(1024), last: std.sys.Clock.now() })
+        s.next += 1
+    }
+}
+
+priv fn flush(mut c: Conn, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let sent: u64 = 0
+    let f = std.os.from_raw(c.fd)
+    while sent < c.outbox.len() && !c.gone {
+        let step: Option<u64> = try {
+            .Some(std.sys.Net.send_from(f, c.outbox, sent)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { c.gone = true }
+                .None
+            },
+        }
+        let .Some(n) = step else { break }
+        sent += n
+    }
+    let _ = std.os.into_raw(move f)
+    c.outbox.consume(sent)
+    let writes = c.outbox.len() > 0
+    if writes != c.writes && !c.gone {
+        let interest = if writes { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+        std.sys.Poll.modify(mut poll, c.fd, std.sys.Token { raw: c.id }, interest) ?? ()
+        c.writes = writes
+    }
+    if !writes && c.closing && !c.parked { c.gone = true }
+}
+
+priv fn receive(mut c: Conn) needs { std.sys.Net } {
+    let f = std.os.from_raw(c.fd)
+    try {
+        let n = std.sys.Net.recv_upto(f, mut c.inbox, 65536)?
+        if n == 0 { c.gone = true }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .WouldBlock) { c.gone = true }
+        },
+    }
+    let _ = std.os.into_raw(move f)
+    if c.inbox.len() > MAX_HEAD + MAX_BODY + 65536 { c.gone = true }
+}
+
+priv fn serve_requests(mut s: Server, at: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } {
+    while !s.conns[at].parked && !s.conns[at].closing && !s.conns[at].gone && s.conns[at].inbox.len() > 0 {
+        match parse_head(s.conns[at].inbox) {
+            .More => return,
+            .Bad { status, message } => {
+                write_reply(mut s.conns[at].outbox, problem(status, "bad_request", message).reply(), true, "")
+                s.conns[at].closing = true
+            },
+            .Head(r) => {
+                let refused: Option<Reply> = try {
+                    let _ = authorize(s.engine, s.tokens, r)?
+                    .None
+                } catch {
+                    p => .Some(p.reply()),
+                }
+                if refused is .Some(reply) {
+                    write_reply(mut s.conns[at].outbox, reply, true, "")
+                    s.conns[at].closing = true
+                    return
+                }
+                if s.conns[at].inbox.len() < r.head + r.length { return }
+                let body = s.conns[at].inbox.view_range(r.head, r.head + r.length).to_vec()
+                s.conns[at].inbox.consume(r.head + r.length)
+                if r.close { s.conns[at].closing = true }
+                let routed = try {
+                    route(mut s.engine, r, body, s.conns[at].id)?
+                } catch {
+                    p => Routed { reply: .Some(p.reply()) },
+                }
+                if routed.reply is .Some(reply) {
+                    write_reply(mut s.conns[at].outbox, reply, r.close, routed.allow)
+                } else {
+                    s.conns[at].parked = true
+                }
+            },
+        }
+    }
+}
+
+priv fn conn_at(s: Server, id: u64) -> Option<u64> {
+    for i in 0..s.conns.len() {
+        if s.conns[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn deliver(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } {
+    s.engine.settle_drains()
+    while s.engine.answers.len() > 0 {
+        let todo = std.mem.replace(mut s.engine.answers, [])
+        for a in todo {
+            let .Some(at) = conn_at(s, a.conn) else { continue }
+            write_reply(mut s.conns[at].outbox, a.reply, s.conns[at].closing, "")
+            s.conns[at].parked = false
+            s.conns[at].last = std.sys.Clock.now()
+            flush(mut s.conns[at], mut poll)
+            serve_requests(mut s, at)
+            flush(mut s.conns[at], mut poll)
+        }
+        s.engine.settle_drains()
+    }
+}
+
+priv fn bury(mut s: Server, mut poll: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let i: u64 = 0
+    while i < s.conns.len() {
+        let quiet = now - (if s.conns[i].last < now { s.conns[i].last } else { now })
+        let limit = if s.conns[i].inbox.len() > 0 { HEAD_TIME } else { IDLE_TIME }
+        if !s.conns[i].parked && quiet > limit { s.conns[i].gone = true }
+        if s.conns[i].gone {
+            let id = s.conns[i].id
+            let fd = s.conns[i].fd
+            s.engine.forget(id)
+            std.sys.Poll.deregister(mut poll, fd) ?? ()
+            drop_fd(fd)
+            s.conns.retain({ c => c.id != id })
+        } else {
+            i += 1
+        }
+    }
+}
+
+pub fn run(mut s: Server, listener: i32, signals: std.sys.SignalWatcher, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, Reap } {
+    let ready: Vec<std.sys.PollEvent> = []
+    while !s.stopping || !s.engine.is_down(std.sys.Clock.now()) {
+        let now = std.sys.Clock.now()
+        let wake = s.engine.next_wake()
+        let wait = if wake > now { wake - now } else { 0 }
+        try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(wait))?
+        } catch {
+            std.sys.IoError { .. } => ready = [],
+        }
+        s.engine.reap()
+        for ev in ready {
+            if ev.token.raw == LISTENER {
+                accept_all(mut s, mut poll, listener)
+            } else if ev.token.raw == SIGNALS {
+                if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) && !s.stopping {
+                    s.stopping = true
+                    s.engine.shut_down()
+                }
+            } else if conn_at(s, ev.token.raw) is .Some(at) {
+                s.conns[at].last = std.sys.Clock.now()
+                if ev.readable || ev.hangup || ev.error { receive(mut s.conns[at]) }
+                if !s.conns[at].gone { serve_requests(mut s, at) }
+                if !s.conns[at].gone { flush(mut s.conns[at], mut poll) }
+            }
+        }
+        let changed = s.engine.look_at_stops()
+        changed = s.engine.expire() || changed
+        let later = std.sys.Clock.now()
+        if later >= s.engine.next_sweep {
+            s.engine.next_sweep = later + s.engine.cfg.sweep
+            s.engine.sweep() ?? ()
+            let _ = s.engine.thrashing()
+            s.engine.watch_processes()
+            bury(mut s, mut poll, later)
+        }
+        s.engine.pump(changed || s.stopping)
+        deliver(mut s, mut poll)
+        let dead = false
+        for c in s.conns {
+            if c.gone { dead = true }
+        }
+        if dead { bury(mut s, mut poll, later) }
+    }
+}

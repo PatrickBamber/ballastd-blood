@@ -1,0 +1,514 @@
+namespace ballast.daemon
+
+pub const VERSION: str = "0.1.0"
+
+pub fn phase_name(p: ballast.core.Phase) -> str {
+    match p {
+        .Reserved => "reserved",
+        .Starting => "starting",
+        .Running => "running",
+        .Stopping => "stopping",
+    }
+}
+
+pub fn write_lease(mut j: ballast.text.Json, e: Engine, at: u64, now: u64) {
+    let p = e.procs[at]
+    let .Some(i) = e.core.job_at(p.lease) else { j.null(); return }
+    let job = e.core.jobs[i]
+    j.open()
+    j.key("lease_id")
+    j.text(lease_name(p.lease))
+    j.key("workload_id")
+    j.text(p.wid)
+    j.key("owner")
+    j.text(job.owner)
+    j.key("state")
+    j.text(phase_name(job.phase))
+    j.key("armed_at_ns")
+    j.num(job.armed)
+    let until = job.expires()
+    j.key("expires_at_ns")
+    if until == 0 { j.null() } else { j.num(until) }
+    j.key("expires_in_s")
+    if until == 0 { j.null() } else { j.float(ballast.text.seconds(until.to_i64() - now.to_i64())) }
+    j.key("ttl_s")
+    j.maybe_seconds(job.ttl)
+    j.key("idle_ttl_s")
+    j.maybe_seconds(job.idle)
+    j.key("pid")
+    if p.pid == 0 { j.null() } else { j.num(p.pid.to_u64()) }
+    j.close()
+}
+
+priv fn write_hold_as(mut j: ballast.text.Json, e: Engine, at: u64, now: u64, live: bool) {
+    let n = e.notes[at]
+    let .Some(i) = e.core.hold_at(n.id) else { j.null(); return }
+    let h = e.core.holds[i]
+    j.open()
+    j.key("reservation_id")
+    j.text(hold_name(n.id))
+    j.key("pool")
+    j.text(e.cfg.pools[h.pool].id)
+    j.key("bytes")
+    j.num(h.bytes)
+    j.key("owner")
+    j.text(h.owner)
+    j.key("label")
+    j.maybe_text(n.label.clone())
+    j.key("ttl_s")
+    j.float(ballast.text.seconds(h.ttl.to_i64()))
+    j.key("created_at_ns")
+    j.num(n.created)
+    j.key("renewed_at_ns")
+    j.num(h.renewed)
+    j.key("expires_at_ns")
+    j.num(h.expires())
+    j.key("expires_in_s")
+    j.float(ballast.text.seconds(h.expires().to_i64() - now.to_i64()))
+    j.key("attribution")
+    j.text(if n.cgroup is .Some(_) { "cgroup" } else if n.pid is .Some(_) { "pid" } else { "unattributed" })
+    j.key("cgroup")
+    j.maybe_text(n.cgroup.clone())
+    j.key("pid")
+    if n.pid is .Some(pid) { j.num(pid.to_u64()) } else { j.null() }
+    j.key("usage_bytes")
+    j.maybe_num(h.used)
+    j.key("debt_bytes")
+    if live { j.num(h.debt(h.pool)) } else { j.null() }
+    j.close()
+}
+
+pub fn write_hold(mut j: ballast.text.Json, e: Engine, at: u64, now: u64) {
+    write_hold_as(mut j, e, at, now, true)
+}
+
+pub fn write_ended_hold(mut j: ballast.text.Json, e: Engine, at: u64, now: u64) {
+    write_hold_as(mut j, e, at, now, false)
+}
+
+pub fn write_cause(mut j: ballast.text.Json, x: Ending) {
+    if x.cause_kind.len() == 0 { j.null(); return }
+    j.open()
+    j.key("kind")
+    j.text(x.cause_kind)
+    j.key("id")
+    if x.cause_id.len() == 0 { j.null() } else { j.text(x.cause_id) }
+    j.key("spec_name")
+    if x.cause_spec.len() == 0 { j.null() } else { j.text(x.cause_spec) }
+    j.close()
+}
+
+priv fn write_summary(mut j: ballast.text.Json, e: Engine, at: u64, state: str) {
+    let p = e.procs[at]
+    let live = state != "stopped"
+    j.open()
+    j.key("outstanding_bytes")
+    let job = e.core.job_at(p.lease)
+    if live && job is .Some(i) {
+        let sum: u64 = 0
+        for k in 0..e.cfg.pools.len() { sum += e.core.jobs[i].debt(k) }
+        j.num(sum)
+    } else {
+        j.null()
+    }
+    j.key("pool_peak_bytes")
+    j.open()
+    if !live && p.pid != 0 {
+        for k in 0..e.cfg.pools.len() {
+            if e.cfg.specs[p.spec].pool_charge[k] > 0 && e.cfg.pools[k].kind != "vram" {
+                j.key(e.cfg.pools[k].id)
+                j.num(p.peak)
+            }
+        }
+    }
+    j.close()
+    j.key("workload_id")
+    j.text(p.wid)
+    j.key("spec_name")
+    j.text(e.cfg.specs[p.spec].name)
+    j.key("owner")
+    j.text(if job is .Some(i) { e.core.jobs[i].owner.clone() } else { "" })
+    j.key("state")
+    j.text(state)
+    j.key("charges")
+    j.open()
+    for d in 0..e.cfg.domains.len() {
+        if e.cfg.specs[p.spec].declared[d] {
+            j.key(e.cfg.domains[d].id)
+            j.num(e.cfg.specs[p.spec].charge[d])
+        }
+    }
+    j.close()
+    j.key("usage")
+    j.open()
+    if live && p.measured {
+        let use = e.domain_use(at)
+        for d in 0..use.len() {
+            if e.cfg.domains[d].kind == "host" || use[d] > 0 {
+                j.key(e.cfg.domains[d].id)
+                j.num(use[d])
+            }
+        }
+    }
+    j.close()
+    j.key("lease_id")
+    if live { j.text(lease_name(p.lease)) } else { j.null() }
+    j.raw("\"readiness\":null,\"dependants\":[]")
+    j.key("use")
+    if state == "running" {
+        j.raw("{\"state\":\"unknown\",\"last_used_s\":null,\"reclaimable\":false,\"reason\":\"its server reports no requests and tokens\"}")
+    } else {
+        j.null()
+    }
+    j.raw("\"starting_for_s\":null,\"typical_start_s\":null,\"memory\":null")
+    j.close()
+}
+
+pub fn summary_text(e: Engine, at: u64, state: str) -> str {
+    let j = ballast.text.Json.new()
+    write_summary(mut j, e, at, state)
+    (move j).done()
+}
+
+priv fn write_pool(mut j: ballast.text.Json, e: Engine, k: u64) {
+    let cfg = e.cfg.pools[k]
+    let pool = e.core.pools[k]
+    let debt = e.core.job_debt(k)
+    let reserved: u64 = 0
+    let unattributed: u64 = 0
+    let reservation_used: u64 = 0
+    for h in e.core.holds {
+        if h.pool == k {
+            reserved += h.bytes
+            if h.used is .Some(n) { reservation_used += n } else { unattributed += h.bytes }
+        }
+    }
+    let settling: u64 = 0
+    for job in e.core.jobs {
+        if job.phase == ballast.core.Phase.Starting { settling += job.debt(k) }
+    }
+    let used: u64 = 0
+    for i in 0..e.procs.len() {
+        let use = e.domain_use(i)
+        for d in 0..use.len() {
+            if e.cfg.domains[d].pool == k { used += use[d] }
+        }
+    }
+    let headroom = e.core.headroom(k)
+    let floor = cfg.floor.to_i64()
+    j.open()
+    j.key("pool")
+    j.text(cfg.id)
+    j.key("kind")
+    j.text(cfg.kind)
+    j.key("domains")
+    j.open_list()
+    for d in e.cfg.domains {
+        if d.pool == k { j.text(d.id) }
+    }
+    j.close_list()
+    j.key("capacity_bytes")
+    j.num(cfg.capacity)
+    j.key("floor_bytes")
+    j.num(cfg.floor)
+    j.key("observed_available_bytes")
+    j.num(pool.available)
+    j.key("release_credit_bytes")
+    j.num(pool.credit)
+    j.key("debt_bytes")
+    j.num(debt)
+    j.key("observed_headroom_bytes")
+    j.int((pool.available + pool.credit).to_i64() - debt.to_i64())
+    j.key("headroom_bytes")
+    j.int(headroom)
+    j.key("admissible_bytes")
+    j.int(if headroom > floor { headroom - floor } else { 0 })
+    j.key("reserved_bytes")
+    j.num(reserved)
+    j.key("reservation_debt_bytes")
+    j.num(e.core.hold_debt(k))
+    j.key("unattributed_reserved_bytes")
+    j.num(unattributed)
+    j.key("settling_bytes")
+    j.num(settling)
+    j.key("workload_used_bytes")
+    j.num(used)
+    j.key("other_used_bytes")
+    let others = cfg.capacity.to_i64() - pool.available.to_i64() - used.to_i64() - reservation_used.to_i64()
+    j.int(if others > 0 { others } else { 0 })
+    let host = cfg.kind != "vram"
+    j.key("cache_bytes")
+    if e.memory is .Some(m) && host { j.num(m.file_cache) } else { j.null() }
+    j.key("level")
+    j.text(if headroom < floor && settling > 0 {
+        "settling"
+    } else if headroom < 0 {
+        "over"
+    } else if headroom < floor || 10 * (headroom - floor) < cfg.capacity.to_i64() {
+        "low"
+    } else {
+        "roomy"
+    })
+    j.key("swap")
+    if e.memory is .Some(m) && host {
+        j.open()
+        j.key("total_bytes")
+        j.num(m.swap_total)
+        j.key("used_bytes")
+        j.num(m.swap_total - m.swap_free)
+        j.raw("\"in_bytes_per_s\":null,\"out_bytes_per_s\":null")
+        j.close()
+    } else {
+        j.null()
+    }
+    j.close()
+}
+
+pub fn Engine.leases_text(e: Engine, now: u64) -> str {
+    let j = ballast.text.Json.new()
+    j.open_list()
+    for i in 0..e.procs.len() { write_lease(mut j, e, i, now) }
+    j.close_list()
+    (move j).done()
+}
+
+pub fn Engine.holds_text(e: Engine, now: u64) -> str {
+    let j = ballast.text.Json.new()
+    j.open_list()
+    for i in 0..e.notes.len() { write_hold(mut j, e, i, now) }
+    j.close_list()
+    (move j).done()
+}
+
+pub fn write_exit(mut j: ballast.text.Json, exit: Option<Exit>) {
+    j.key("exit_code")
+    j.maybe_num(if exit is .Some(x) { x.code } else { .None })
+    j.key("signal")
+    j.maybe_num(if exit is .Some(x) { x.signal } else { .None })
+}
+
+priv fn write_ending(mut j: ballast.text.Json, e: Engine, i: u64, now: u64) {
+    let x = e.endings[i]
+    j.open()
+    j.key("spec_name")
+    j.text(e.cfg.specs[x.spec].name)
+    j.key("workload_id")
+    j.text(x.wid)
+    j.key("outcome")
+    j.text(outcome_of(x.reason, x.exit))
+    j.key("reason")
+    j.text(x.reason)
+    write_exit(mut j, x.exit)
+    j.key("evicted_for")
+    write_cause(mut j, x)
+    j.key("retry_after_s")
+    let until = x.at + x.cooldown
+    if x.cooldown > 0 && until > now { j.float(ballast.text.seconds((until - now).to_i64())) } else { j.null() }
+    j.key("age_s")
+    j.float(ballast.text.seconds((now - x.at).to_i64()))
+    j.close()
+}
+
+pub fn Engine.stale(e: Engine, now: u64) -> bool {
+    e.swept_at == 0 || now > e.swept_at + 3 * e.cfg.sweep
+}
+
+pub fn Engine.status_text(e: Engine, now: u64) -> str {
+    let j = ballast.text.Json.new()
+    j.open()
+    j.raw("\"auto_optimise\":\"off\",\"auto_history\":[],\"auto_settings\":{\"balanced_room_percent\":10.0,\"balanced_pressure_s\":45.0,\"aggressive_room_percent\":20.0,\"aggressive_pressure_s\":15.0,\"cooldown_s\":120.0,\"stops_per_pass\":1,\"plan_lifetime_s\":300.0,\"answer_timeout_s\":1.5}")
+    j.key("display_name")
+    j.maybe_text(e.cfg.display_name.clone())
+    j.key("version")
+    j.text(VERSION)
+    j.key("driver")
+    j.text(e.cfg.driver)
+    j.key("boot_id")
+    j.text(e.boot)
+    j.key("generation")
+    j.num(e.core.generation)
+    j.key("pools")
+    j.open_list()
+    for k in 0..e.cfg.pools.len() { write_pool(mut j, e, k) }
+    j.close_list()
+    j.key("workloads")
+    j.open_list()
+    for i in 0..e.procs.len() {
+        let state = if e.core.job_at(e.procs[i].lease) is .Some(at) { phase_name(e.core.jobs[at].phase) } else { "failed" }
+        write_summary(mut j, e, i, state)
+    }
+    j.close_list()
+    j.key("leases")
+    j.raw(e.leases_text(now))
+    j.key("starting")
+    j.open()
+    for k in 0..e.cfg.pools.len() {
+        j.key(e.cfg.pools[k].id)
+        j.open_list()
+        for p in e.procs {
+            if e.core.job_at(p.lease) is .Some(at) && e.core.jobs[at].phase == ballast.core.Phase.Starting && e.core.jobs[at].charge[k] > 0 { j.text(p.wid) }
+        }
+        j.close_list()
+    }
+    j.close()
+    j.key("stopping")
+    j.open_list()
+    for p in e.procs {
+        if p.reason.len() > 0 { j.text(p.wid) }
+    }
+    j.close_list()
+    j.raw("\"inflight\":[],\"unverified\":{}")
+    j.key("inconsistent")
+    if e.journal.broken { j.text("the journal could not be written") } else { j.null() }
+    j.key("psi")
+    j.open()
+    j.key("enabled")
+    j.flag(e.cfg.psi_guard)
+    let some = if e.pressure is .Some(p) { p.some_avg10 } else { 0.0 }
+    let full = if e.pressure is .Some(p) { p.full_avg10 } else { 0.0 }
+    j.key("thrashing")
+    j.flag(e.cfg.psi_guard && (some >= 50.0 || full >= 20.0))
+    j.raw("\"reason\":null")
+    j.key("some_avg10")
+    j.float(some)
+    j.key("full_avg10")
+    j.float(full)
+    j.raw("\"some_limit\":50.0,\"full_limit\":20.0,\"level\":null,\"available_percent\":null,\"errors\":[]")
+    j.close()
+    j.key("recovery")
+    j.open_list()
+    for r in e.recovered { j.text(r) }
+    j.close_list()
+    j.key("reservations")
+    j.raw(e.holds_text(now))
+    j.key("last_sweep_at")
+    if e.swept_at == 0 { j.null() } else { j.text(e.swept_wall) }
+    j.key("last_sweep_age_s")
+    if e.swept_at == 0 { j.null() } else { j.float(ballast.text.seconds((now - e.swept_at).to_i64())) }
+    j.key("last_sweep_error")
+    j.maybe_text(e.sweep_error.clone())
+    j.key("sweep_stale")
+    j.flag(e.stale(now))
+    j.key("host_os")
+    j.text(e.host_os)
+    j.key("endings")
+    j.open_list()
+    for i in 0..e.endings.len() {
+        let last = true
+        for k in i + 1..e.endings.len() {
+            if e.endings[k].spec == e.endings[i].spec { last = false }
+        }
+        if last { write_ending(mut j, e, i, now) }
+    }
+    j.close_list()
+    j.key("measurement_problem")
+    j.maybe_text(e.gpu_problem.clone())
+    j.close()
+    (move j).done()
+}
+
+priv fn write_check(mut j: ballast.text.Json, name: str, ok: bool, detail: str) {
+    j.key(name)
+    j.open()
+    j.key("ok")
+    j.flag(ok)
+    j.key("detail")
+    j.text(detail)
+    j.close()
+}
+
+pub fn Engine.ready_reply(e: Engine, now: u64) -> Reply {
+    let swept = e.sweep_error is .None && !e.stale(now)
+    let store = !e.journal.broken
+    let open = !e.core.draining
+    let ready = swept && store && open
+    let j = ballast.text.Json.new()
+    j.open()
+    j.key("ready")
+    j.flag(ready)
+    j.key("checks")
+    j.open()
+    write_check(mut j, "recovery", true, "${e.recovered.len()} action(s)")
+    write_check(mut j, "store", store, if store { "journal v1" } else { "a journal write failed; restart to recover" })
+    write_check(mut j, "orchestrator", store, "")
+    write_check(mut j, "admission", open, if open { "open" } else if e.closed { "closed: restart to admit" } else { "closed: draining" })
+    let age = ""
+    age.push_f64(ballast.text.seconds((now - e.swept_at).to_i64()), 1)
+    write_check(mut j, "probe_sweep", swept, if e.sweep_error is .Some(why) { why.clone() } else { "last sweep ${age}s ago" })
+    write_check(mut j, "background", true, "sweep and reaper running")
+    write_check(mut j, "reaper", true, "last pass ok")
+    j.close()
+    j.close()
+    Reply { status: if ready { 200 } else { 503 }, body: (move j).done() }
+}
+
+pub fn Engine.plan_reply(mut e: Engine, spec: u64) -> Reply needs { std.sys.Fs, std.sys.Clock, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } {
+    e.sweep() ?? ()
+    let need = e.cfg.specs[spec].pool_charge.clone()
+    let plan = e.plan(need, e.cfg.specs[spec].priority, std.sys.Clock.now(), e.unnoticed())
+    let good = e.plan_works(need, plan)
+    let short = ""
+    let j = ballast.text.Json.new()
+    j.open()
+    j.key("placement_group")
+    j.maybe_text(e.cfg.specs[spec].group.clone())
+    j.key("reusable")
+    j.null()
+    j.key("workload")
+    j.text(e.cfg.specs[spec].name)
+    j.key("feasible")
+    j.flag(good)
+    j.key("needs_eviction")
+    j.flag(plan.victims.len() > 0)
+    j.key("victims")
+    j.open_list()
+    let names = ""
+    for v in plan.victims {
+        if e.proc_at(v) is .Some(i) {
+            j.text(e.procs[i].wid)
+            if names.len() > 0 { names.push(", ") }
+            names.push(e.procs[i].wid)
+        }
+    }
+    j.close_list()
+    j.raw("\"dependants\":[],\"reasons\":[]")
+    j.key("pools")
+    j.open_list()
+    for k in 0..need.len() {
+        if need[k] == 0 { continue }
+        let required = e.cfg.pools[k].floor + need[k]
+        let headroom = e.core.headroom(k)
+        let projected = headroom + plan.recovered[k].to_i64()
+        let fine = projected >= required.to_i64()
+        if !fine {
+            if short.len() > 0 { short.push("; ") }
+            short.push("${e.cfg.pools[k].id}: need $required bytes, headroom $headroom, ${sources(plan, k)}")
+        }
+        j.open()
+        j.key("pool")
+        j.text(e.cfg.pools[k].id)
+        j.key("required_bytes")
+        j.num(required)
+        j.key("headroom_bytes")
+        j.int(headroom)
+        j.key("recovered_bytes")
+        j.num(plan.recovered[k])
+        j.key("projected_bytes")
+        j.int(projected)
+        j.key("satisfied")
+        j.flag(fine)
+        j.close()
+    }
+    j.close_list()
+    j.key("summary")
+    j.text(if short.len() > 0 { "infeasible: $short" } else if names.len() > 0 { "feasible, evicting $names" } else { "feasible" })
+    let why = e.thrashing()
+    j.key("thrashing")
+    if e.cfg.psi_guard { j.flag(why is .Some(_)) } else { j.null() }
+    j.key("thrash_reason")
+    j.maybe_text(why)
+    j.key("observation_error")
+    j.maybe_text(e.sweep_error.clone())
+    j.close()
+    Reply { status: 200, body: (move j).done() }
+}

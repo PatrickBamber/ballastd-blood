@@ -1,0 +1,234 @@
+namespace ballast.client
+
+pub fn print_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$s\n") ?? ()
+}
+
+pub fn complain(t: Trouble, as_json: bool) -> u8 needs { std.sys.Stdio } {
+    if as_json {
+        let j = ballast.text.Json.new()
+        j.open()
+        j.key("error")
+        j.open()
+        j.key("code")
+        j.text(t.code)
+        j.key("message")
+        j.text(t.message)
+        if t.details is .Some(d) {
+            j.key("details")
+            j.raw(d.encode())
+        }
+        j.close()
+        j.close()
+        print_line(dump(std.json.Value.parse((move j).done()) ?? std.json.Value.Null, false))
+    }
+    std.sys.Stdio.eprintln("${t.code}: ${t.message}")
+    t.exit
+}
+
+pub fn connection(a: Args, mutates: bool) -> Endpoint needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
+    if a.get("--uds") is .Some(_) { fail unsupported("Unix sockets are not supported: use --url") }
+    let e = if a.get("--link") is .Some(name) {
+        if a.get("--url") is .Some(_) { fail invalid("give at most one of --url, --link") }
+        endpoint_of(name)?
+    } else {
+        parse_url(a.get("--url") ?? std.sys.Env.var("BALLAST_URL") ?? DEFAULT_URL)?
+    }
+    if a.get("--token") is .Some(t) { e.token = first_token(t)? }
+    let names: Vec<str> = ["BALLAST_TOKEN", "BALLASTD_TOKEN"]
+    if !mutates { names.push("BALLASTD_READ_TOKEN") }
+    names.push("BALLASTD_MUTATE_TOKEN")
+    for n in names {
+        if e.token is .None && std.sys.Env.var(n) is .Some(t) { e.token = first_token(t)? }
+    }
+    if a.number("--timeout")? is .Some(s) { e.timeout = s }
+    e
+}
+
+priv fn connection_options(more: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = ["--url", "--uds", "--link", "--token", "--timeout"]
+    for m in more { out.push(m.clone()) }
+    out
+}
+
+pub fn status(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Trouble } {
+    let a = parse_args(args, 1, connection_options([]), ["--json"], 0)?
+    if a.command.len() > 0 { fail invalid("status takes no arguments") }
+    let e = connection(a, false)?
+    let data = call(e, "GET", "/status", .None)?
+    let ready = send(e, "GET", "/ready", .None, e.timeout)?
+    if ready.status != 200 && ready.status != 503 { fail refusal(ready) }
+    let well = ready.status == 200
+    if a.has("--json") {
+        let text = data.encode()
+        let whole = std.json.Value.parse("${text[..text.len() - 1]},\"ready\":$well}") ?? data
+        print_line(dump(whole, true))
+    } else {
+        print_line(status_text(data))
+    }
+    let odd = member(data, "inconsistent")
+    if !well || !(odd.is_null() || odd.as_bool() == .Some(false)) {
+        let failing: Vec<str> = []
+        let checks = member(ready.value, "checks")
+        for k in keys_of(checks) {
+            if member(member(checks, k), "ok").as_bool() != .Some(true) { failing.push(k.clone()) }
+        }
+        std.sys.Stdio.eprintln("ballast status: daemon not ready (${joined(failing, ", ")})")
+        return 1
+    }
+    0
+}
+
+priv fn close_watcher(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    std.sys.Signals.close(move w) ?? ()
+}
+
+priv fn exists(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which(program, .AllowScripts) is .Some(_)
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { Trouble } {
+    let a = parse_args(args, 1, connection_options(["--owner", "--ttl", "--idle-ttl", "--renew-every"]), ["--json"], 1)?
+    if a.words.len() != 1 { fail invalid("missing argument 'WORKLOAD'") }
+    let ttl = a.number("--ttl")?
+    let idle = a.number("--idle-ttl")?
+    let every = a.number("--renew-every")?
+    if every is .Some(x) && x < 0.05 { fail invalid("--renew-every must be at least 0.05") }
+    if a.has("--json") && a.command.len() > 0 { fail invalid("--json cannot be combined with COMMAND (stdout belongs to COMMAND)") }
+    let e = connection(a, true)?
+    let owner = a.name("--owner", "run-${std.sys.Process.pid()}")?
+    let j = ballast.text.Json.new()
+    j.open()
+    j.key("workload")
+    j.text(a.words[0])
+    j.key("owner")
+    j.text(owner)
+    if ttl is .Some(x) {
+        j.key("ttl_s")
+        j.float(x)
+    }
+    if idle is .Some(x) {
+        j.key("idle_ttl_s")
+        j.float(x)
+    }
+    j.close()
+    std.sys.Process.ignore_sigpipe()
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) ?? fail invalid("cannot watch signals")
+    defer close_watcher(move signals)
+    let got = call_within(e, "POST", "/leases", .Some((move j).done()), if e.timeout > 180.0 { e.timeout } else { 180.0 })?
+    let lease = member(got, "lease")
+    let id = text_of(lease, "lease_id")
+    let wid = text_of(got, "workload_id")
+    if ballast.text.parse_id(id, "lease-") is .None { fail Trouble { exit: 6, code: "bad_response", message: "the daemon returned a malformed lease" } }
+    if a.has("--json") { print_line(dump(got, false)) }
+    let limit = member(lease, "idle_ttl_s").as_f64()
+    let period = if limit is .Some(x) && x / 3.0 < 10.0 { x / 3.0 } else { 10.0 }
+    let h = Held { prog: "run", noun: "lease", owner, path: "/leases/$id", id: id.clone(), every: every ?? period, ttl: limit, env: ["BALLAST_LEASE_ID=$id", "BALLAST_WORKLOAD_ID=$wid"] }
+    std.sys.Stdio.eprintln("ballast run: acquired $id for $wid")
+    supervise(h, e, a.command, signals)
+}
+
+pub fn renew_interval(ttl: f64) -> f64 {
+    let third = ttl / 3.0
+    let period = if third < 0.05 { 0.05 } else if third > 60.0 { 60.0 } else { third }
+    if period > ttl / 2.0 { ttl / 2.0 } else { period }
+}
+
+pub fn reserve(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random } fails { Trouble } {
+    let a = parse_args(args, 1, connection_options(["--pool", "--owner", "--ttl", "--renew-every", "--label", "--cgroup", "--pid", "--wait", "--docker"]), ["--json", "--no-evict", "--scope", "--no-scope"], 1)?
+    if a.words.len() != 1 { fail invalid("missing argument 'SIZE'") }
+    if a.get("--docker") is .Some(_) { fail unsupported("--docker is not supported by this build: give the container's --cgroup") }
+    let ttl = a.number("--ttl")? ?? 300.0
+    let every = a.number("--renew-every")?
+    if a.has("--json") && a.command.len() > 0 { fail invalid("--json cannot be combined with COMMAND (stdout belongs to COMMAND)") }
+    let bytes = ballast.text.parse_size(a.words[0]) ?? fail invalid("size must be a positive byte count such as 12GiB, got '${a.words[0]}'")
+    if ttl > 86400.0 { fail invalid("--ttl must be at most 86400s (renewal keeps it alive)") }
+    if ttl < 0.001 { fail invalid("--ttl must be at least 0.001s") }
+    if every is .Some(x) && x >= ttl { fail invalid("--renew-every must be shorter than --ttl, or the reservation expires") }
+    let group = a.get("--cgroup")
+    let pid = a.get("--pid")
+    if group is .Some(_) && pid is .Some(_) { fail invalid("give at most one of --cgroup, --pid") }
+    let e = connection(a, true)?
+    let owner = a.name("--owner", "reserve-${std.sys.Process.pid()}")?
+    let boot: Option<str> = try { .Some(ballast.host.read_boot_id()?) } catch { ballast.host.ProbeError { .. } => .None }
+    let j = ballast.text.Json.new()
+    j.open()
+    j.key("bytes")
+    j.num(bytes)
+    j.key("owner")
+    j.text(owner)
+    j.key("ttl_s")
+    j.float(ttl)
+    j.key("evict")
+    j.flag(!a.has("--no-evict"))
+    if a.get("--pool") is .Some(p) {
+        j.key("pool")
+        j.text(p)
+    }
+    if a.get("--label") is .Some(p) {
+        j.key("label")
+        j.text(p)
+    }
+    let wait = 0.0
+    if a.get("--wait") is .Some(text) {
+        wait = std.num.parse_f64(text) ?? fail invalid("'$text' is not a valid number for --wait")
+        if !(wait >= 0.0 && wait <= 60.0) { fail invalid("--wait must be between 0 and 60") }
+        j.key("wait_s")
+        j.float(wait)
+    }
+    if group is .Some(g) {
+        j.key("cgroup")
+        j.text(g)
+    }
+    if pid is .Some(p) {
+        j.key("pid")
+        j.num(std.num.parse_u64(p) ?? fail invalid("'$p' is not a valid process ID"))
+    }
+    let targeted = group is .Some(_) || pid is .Some(_)
+    if targeted && boot is .Some(b) {
+        j.key("boot_id")
+        j.text(b)
+    }
+    j.close()
+    std.sys.Process.ignore_sigpipe()
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) ?? fail invalid("cannot watch signals")
+    defer close_watcher(move signals)
+    let command = a.command.clone()
+    let scoped = !targeted && !a.has("--no-scope") && command.len() > 0
+    let unit: Option<str> = .None
+    if scoped && exists(command[0]) {
+        let name = new_unit()
+        if scope_prefix(name) is .Some(prefix) {
+            for c in command { prefix.push(c.clone()) }
+            command = prefix
+            unit = .Some(name)
+        }
+    }
+    if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(s) { return 128 + s.number().to_u8() }
+    let got = call_within(e, "POST", "/reservations", .Some((move j).done()), e.timeout + wait)?
+    let r = member(got, "reservation")
+    let id = text_of(r, "reservation_id")
+    if ballast.text.parse_id(id, "rsv-") is .None { fail Trouble { exit: 6, code: "bad_response", message: "the daemon returned a malformed reservation" } }
+    if a.has("--json") { print_line(dump(got, false)) }
+    let evicted: Vec<str> = []
+    for v in items_of(got, "evicted") { evicted.push(v.as_str() ?? "") }
+    let note = if evicted.len() > 0 { " (evicted ${joined(evicted, ", ")})" } else { "" }
+    let pool = text_of(r, "pool")
+    std.sys.Stdio.eprintln("ballast reserve: reserved ${ballast.text.gib(bytes.to_i64())} on $pool as $id$note")
+    let given = member(r, "ttl_s").as_f64() ?? ttl
+    let h = Held {
+        prog: "reserve"
+        noun: "reservation"
+        owner
+        path: "/reservations/$id"
+        id: id.clone()
+        every: every ?? renew_interval(given)
+        ttl: .Some(given)
+        env: ["BALLAST_RESERVATION_ID=$id", "BALLAST_RESERVATION_POOL=$pool", "BALLAST_RESERVATION_BYTES=${text_of(r, "bytes")}"]
+        unit
+        attribute: scoped
+        boot
+    }
+    if command.len() > 0 && !targeted && !scoped { std.sys.Stdio.eprintln("ballast reserve: $id is unattributed (no scope requested): it stays held in full, on top of whatever the command allocates") }
+    supervise(h, e, command, signals)
+}

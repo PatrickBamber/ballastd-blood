@@ -1,0 +1,1637 @@
+namespace ballast.daemon
+
+pub const SIGTERM: i32 = 15
+pub const SECOND: u64 = 1000000000
+pub const LONGEST_COOLDOWN: u64 = 900000000000
+pub const KEPT_ENDINGS: u64 = 256
+pub const REAP_TIME: u64 = 1000000000
+pub const SETTLE_TIME: u64 = 5000000000
+/// The time that the memory counters of a stopped workload need to show that it is gone, with a margin.
+const VERIFY_TIME: u64 = 2500000000
+const LAST_TRY: u64 = 20000000
+pub const NEVER: u64 = 18446744073709551615
+pub const LAST_LOOK: u64 = 5000000000
+
+extern service Reap {
+    fn any(pid: i32, mut status: i32, options: i32) -> i32 = "waitpid";
+}
+
+/// How the first process of a workload ended, from its wait status: with an exit code or by a signal.
+@derive(Copy)
+pub struct Exit {
+    code: Option<u64> = .None
+    signal: Option<u64> = .None
+}
+
+pub fn exit_of(status: i32) -> Exit {
+    let low = status & 127
+    if low == 0 {
+        Exit { code: .Some(((status >> 8) & 255).to_u64()) }
+    } else {
+        Exit { signal: .Some(low.to_u64()) }
+    }
+}
+
+pub fn outcome_of(reason: str, exit: Option<Exit>) -> str {
+    if reason == "evicted" || reason == "drain" {
+        "evicted"
+    } else if reason == "start_failed" {
+        "failed"
+    } else if reason == "exited" {
+        if exit is .Some(x) && x.code == .Some(0) { "completed" } else { "failed" }
+    } else {
+        "stopped"
+    }
+}
+
+/// `ours` says that this daemon started the process and can therefore collect its wait status;
+/// it cannot for a workload that it adopted after a restart.
+pub struct Proc {
+    lease: u64
+    wid: str
+    spec: u64
+    scope: str
+    pid: u32 = 0
+    ticks: u64 = 0
+    host_used: u64 = 0
+    gpu_used: u64 = 0
+    measured: bool = false
+    peak: u64 = 0
+    reason: str = ""
+    cause_kind: str = ""
+    cause_id: str = ""
+    cause_spec: str = ""
+    stop_by: u64 = 0
+    look_at: u64 = 0
+    backoff: u64 = 0
+    killed: bool = false
+    ours: bool = false
+    exit: Option<Exit> = .None
+    reap_by: u64 = 0
+    settle_by: u64 = 0
+    waiters: Vec<u64> = []
+}
+
+pub struct Note {
+    id: u64
+    label: Option<str>
+    created: u64
+    cgroup: Option<str>
+    pid: Option<u32>
+    ticks: u64
+    inode: u64 = 0
+}
+
+pub struct Ending {
+    spec: u64
+    wid: str
+    lease: u64
+    owner: str
+    reason: str
+    at: u64
+    cooldown: u64
+    cause_kind: str
+    cause_id: str
+    cause_spec: str
+    exit: Option<Exit>
+}
+
+/// `deadline` is what the last look promised to wait for. A request that has stopped nobody by then is refused,
+/// even if it would fit. `held_until` limits how long workloads that have ended by themselves may put off an eviction.
+pub struct Want {
+    ticket: u64 = 0
+    conn: u64
+    is_lease: bool
+    owner: str
+    need: Vec<u64>
+    spec: u64 = 0
+    ttl: u64 = 0
+    idle: u64 = 0
+    group: Option<str> = .None
+    pool: u64 = 0
+    bytes: u64 = 0
+    label: Option<str> = .None
+    cgroup: Option<str> = .None
+    pid: Option<u32> = .None
+    target: Option<Claim> = .None
+    evict: bool = true
+    approved: Option<Vec<str>> = .None
+    since: u64
+    patience: u64 = 0
+    victims: Vec<u64> = []
+    deadline: u64 = 0
+    held_until: u64 = 0
+    evicted: Vec<str> = []
+    queued: bool = false
+    looked: u64 = 0
+}
+
+pub struct Drain {
+    conn: u64
+    close: bool
+    leases: Vec<u64>
+    released: str
+    reservations: str
+    stopped: str
+}
+
+pub struct Answer { conn: u64, reply: Reply }
+
+/// `recovered` includes `coming`, which is freed without stopping anyone else.
+pub struct Plan {
+    victims: Vec<u64>
+    recovered: Vec<u64>
+    coming: Vec<u64>
+    outranked: Vec<str>
+    priority: i64
+}
+
+pub struct Engine {
+    cfg: Config
+    core: ballast.core.Core
+    procs: Vec<Proc> = []
+    notes: Vec<Note> = []
+    endings: Vec<Ending> = []
+    wants: Vec<Want> = []
+    drains: Vec<Drain> = []
+    answers: Vec<Answer> = []
+    journal: Journal
+    nvml: ballast.host.Nvml = ballast.host.Nvml {}
+    boot: str
+    parent: str = ""
+    self_path: str
+    memory: Option<ballast.host.Memory> = .None
+    pressure: Option<ballast.host.Pressure> = .None
+    gpu_problem: Option<str> = .None
+    sweep_error: Option<str> = .None
+    swept_at: u64 = 0
+    swept_wall: str = ""
+    next_sweep: u64 = 0
+    recovered: Vec<str> = []
+    closed: bool = false
+    leaving: bool = false
+    host_os: str
+}
+
+pub fn Note.target(n: Note) -> Option<Claim> {
+    if n.cgroup is .None && n.pid is .None { return .None }
+    .Some(Claim { cgroup: n.cgroup.clone(), pid: n.pid ?? 0, ticks: n.ticks, inode: n.inode, group: n.cgroup.clone() })
+}
+
+pub fn Note.aim(mut n: Note, c: Claim) {
+    n.cgroup = c.cgroup.clone()
+    n.pid = if c.pid == 0 { .None } else { .Some(c.pid) }
+    n.ticks = c.ticks
+    n.inode = c.inode
+}
+
+priv fn located(c: Claim) -> Option<Claim> needs { std.sys.Fs } fails { ballast.host.ProbeError } {
+    let out = c.clone()
+    if c.cgroup is .None {
+        let leader = ballast.host.leader_of(c.pid)? ?? return .None
+        out.group = ballast.host.cgroup_of(leader)?
+        if ballast.host.start_ticks(c.pid)? != .Some(c.ticks) { return .None }
+        out.space = leader
+    }
+    .Some(out)
+}
+
+priv fn relate(mut claims: Vec<Option<Claim>>, scopes: Vec<str>) needs { std.sys.Fs, ballast.host.Kinship } {
+    if !claims.any({ c => c is .Some(one) && one.cgroup is .None }) { return }
+    let members: Vec<(u32, str)> = []
+    for scope in scopes {
+        for pid in ballast.host.scope_pids(scope) ?? [] { members.push((pid, scope.clone())) }
+    }
+    for i in 0..claims.len() {
+        let .Some(mine) = claims[i].clone() else { continue }
+        if mine.cgroup is .Some(_) { continue }
+        for k in 0..i {
+            if claims[k] is .Some(other) && other.cgroup is .None && ballast.host.share_memory(other.space, mine.space) {
+                let space = other.space
+                mine.space = space
+                break
+            }
+        }
+        for m in members {
+            if ballast.host.share_memory(mine.space, m.0) { mine.group = .Some(m.1.clone()) }
+        }
+        claims[i] = .Some(mine)
+    }
+}
+
+priv fn resolve(cgroup: Option<str>, pid: Option<u32>) -> Claim needs { std.sys.Fs } fails { Problem } {
+    if cgroup is .Some(path) {
+        let inode = ballast.host.scope_inode(path) ?? fail problem(422, "invalid_reservation", "cannot measure cgroup '$path': it does not exist")
+        let seen = ballast.host.read_scope(path) ?? fail problem(422, "invalid_reservation", "cannot measure cgroup '$path': its memory cannot be read")
+        if seen.removed || (ballast.host.scope_inode(path) ?? 0) != inode { fail problem(422, "invalid_reservation", "cannot measure cgroup '$path': it was replaced meanwhile") }
+        return Claim { cgroup: .Some(path.clone()), inode, group: .Some(path.clone()) }
+    }
+    let named = pid ?? 0
+    let p = (ballast.host.leader_of(named) ?? .None) ?? fail problem(422, "invalid_reservation", "cannot measure process $named: it does not exist")
+    let ticks = (ballast.host.start_ticks(p) ?? .None) ?? fail problem(422, "invalid_reservation", "cannot measure process $p: it does not exist")
+    if (ballast.host.process_memory(p, ticks) ?? .None) is .None { fail problem(422, "invalid_reservation", "cannot measure process $p: its memory cannot be read") }
+    Claim { pid: p, ticks }
+}
+
+priv fn scopes_of(e: Engine) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in e.procs {
+        if p.scope.len() > 0 { out.push(p.scope.clone()) }
+    }
+    out
+}
+
+priv fn Engine.refuse_overlap(e: Engine, target: Claim, but: u64) needs { std.sys.Fs, ballast.host.Kinship } fails { Problem } {
+    let claims: Vec<Option<Claim>> = [located(target) ?? fail problem(422, "invalid_reservation", "cannot tell what a reservation measures")]
+    for n in e.notes {
+        if n.id != but && n.target() is .Some(c) {
+            claims.push(located(c) ?? fail problem(422, "invalid_reservation", "cannot tell what a reservation measures"))
+        }
+    }
+    let scopes = scopes_of(e)
+    relate(mut claims, scopes)
+    let mine = claims[0].clone() ?? fail problem(422, "invalid_reservation", "cannot measure ${target.name()}: it does not exist")
+    let others: Vec<Claim> = []
+    for i in 1..claims.len() {
+        if claims[i] is .Some(other) { others.push(other.clone()) }
+    }
+    if conflict(mine, scopes, others) is .Some(why) {
+        fail problem(422, "invalid_reservation", "its memory would be counted twice: $why")
+    }
+}
+
+priv fn note_usage(n: Note, workloads: u64) -> Option<u64> needs { std.sys.Fs } fails { ballast.host.ProbeError } {
+    if n.cgroup is .Some(group) {
+        let seen = ballast.host.read_scope(group)?
+        if seen.removed || ballast.host.scope_inode(group)? != n.inode { return .None }
+        return .Some(seen.working_set)
+    }
+    let .Some(used) = ballast.host.process_memory(n.pid ?? 0, n.ticks)? else { return .None }
+    .Some(believable(used, workloads))
+}
+
+pub fn Engine.is_fake(e: Engine) -> bool {
+    e.cfg.driver == "fake"
+}
+
+pub fn audit(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("ballastd.audit $line")
+}
+
+pub fn lease_name(id: u64) -> str {
+    "lease-${ballast.text.hex12(id)}"
+}
+
+pub fn hold_name(id: u64) -> str {
+    "rsv-${ballast.text.hex12(id)}"
+}
+
+priv fn salt() -> u64 needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(2) ?? [0, 0]
+    bytes[0].to_u64() * 256 + bytes[1].to_u64()
+}
+
+pub fn Engine.proc_at(e: Engine, lease: u64) -> Option<u64> {
+    for i in 0..e.procs.len() {
+        if e.procs[i].lease == lease { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Engine.note_at(e: Engine, id: u64) -> Option<u64> {
+    for i in 0..e.notes.len() {
+        if e.notes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Engine.domain_use(e: Engine, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let host_done = false
+    let gpu_done = false
+    for d in e.cfg.domains {
+        if d.kind == "host" && !host_done {
+            out.push(e.procs[at].host_used)
+            host_done = true
+        } else if d.kind == "device" && !gpu_done && e.cfg.pools[d.pool].kind == "unified" {
+            out.push(e.procs[at].gpu_used)
+            gpu_done = true
+        } else {
+            out.push(0)
+        }
+    }
+    out
+}
+
+priv fn credited(e: Engine, at: u64) -> Vec<u64> {
+    let use = e.domain_use(at)
+    let out: Vec<u64> = []
+    for _ in e.cfg.pools { out.push(0) }
+    for d in 0..e.cfg.domains.len() {
+        let most = e.cfg.specs[e.procs[at].spec].charge[d]
+        out[e.cfg.domains[d].pool] += if use[d] < most { use[d] } else { most }
+    }
+    out
+}
+
+priv fn gpu_in(groups: Vec<(str, u64)>, scope: str) -> u64 {
+    let sum: u64 = 0
+    for g in groups {
+        if ballast.host.in_scope(g.0, scope) { sum += g.1 }
+    }
+    sum
+}
+
+priv fn observe(mut e: Engine, now: u64) -> ballast.core.Reading needs { std.sys.Fs, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } fails { ballast.host.ProbeError } {
+    let jobs: Vec<ballast.core.JobReading> = []
+    let holds: Vec<ballast.core.HoldReading> = []
+    let available: Vec<u64> = []
+    let generation = e.core.generation + 1
+    if e.is_fake() {
+        for p in e.cfg.pools { available.push(p.capacity) }
+        return ballast.core.Reading { generation, taken_at: now, available, jobs, holds }
+    }
+    let scoped = e.procs.len() > 0
+    for n in e.notes {
+        if n.cgroup is .Some(_) || n.pid is .Some(_) { scoped = true }
+    }
+    let gpu = if scoped { e.nvml.shared_usage() } else { ballast.host.GpuReading { uses: [], problem: .None } }
+    let first = ballast.host.read_memory()?
+    let note_host: Vec<Option<u64>> = []
+    for i in 0..e.procs.len() {
+        let seen = ballast.host.read_scope(e.procs[i].scope)?
+        e.procs[i].host_used = seen.working_set
+        e.procs[i].measured = !seen.removed || e.procs[i].pid != 0
+    }
+    let claims: Vec<Option<Claim>> = []
+    for n in e.notes {
+        let claim: Option<Claim> = if n.target() is .Some(c) {
+            try { located(c)? } catch { ballast.host.ProbeError { .. } => .None }
+        } else {
+            .None
+        }
+        claims.push(claim)
+    }
+    let scopes = scopes_of(e)
+    relate(mut claims, scopes)
+    let alone = measurable(claims, scopes)
+    let workloads: u64 = 0
+    if e.notes.any({ n => n.pid is .Some(_) }) {
+        for scope in scopes { workloads += ballast.host.scope_anon(scope)? }
+    }
+    for i in 0..e.notes.len() {
+        note_host.push(if alone[i] { note_usage(e.notes[i], workloads) ?? .None } else { .None })
+    }
+    let last = ballast.host.read_memory()?
+    let groups: Vec<(str, u64)> = []
+    let by_pid: Vec<ballast.host.GpuUse> = []
+    if gpu.uses.len() > 0 {
+        let kept = ballast.host.lower_of(gpu, e.nvml.shared_usage())
+        for u in kept.uses {
+            by_pid.push(u)
+            if ballast.host.cgroup_of(u.pid)? is .Some(group) { groups.push((group.clone(), u.bytes)) }
+        }
+    }
+    e.gpu_problem = gpu.problem.clone()
+    let host_available = if first.available < last.available { first.available } else { last.available }
+    e.memory = .Some(last)
+    let totals: Vec<u64> = []
+    for _ in e.cfg.pools { totals.push(0) }
+    for i in 0..e.procs.len() {
+        e.procs[i].gpu_used = gpu_in(groups, e.procs[i].scope)
+        let sum = e.procs[i].host_used + e.procs[i].gpu_used
+        if sum > e.procs[i].peak { e.procs[i].peak = sum }
+        let use = e.domain_use(i)
+        for d in 0..use.len() { totals[e.cfg.domains[d].pool] += use[d] }
+        jobs.push(ballast.core.JobReading { lease: e.procs[i].lease, used: credited(e, i), measured: e.procs[i].measured })
+    }
+    for i in 0..e.notes.len() {
+        let used: Option<u64> = .None
+        if note_host[i] is .Some(host) {
+            let sum = host
+            if e.notes[i].cgroup is .Some(group) { sum += gpu_in(groups, group) }
+            if e.notes[i].pid is .Some(pid) {
+                for u in by_pid {
+                    if u.pid == pid { sum += u.bytes }
+                }
+            }
+            used = .Some(sum)
+        }
+        holds.push(ballast.core.HoldReading { id: e.notes[i].id, used })
+    }
+    for i in 0..e.cfg.pools.len() {
+        let seen = if e.cfg.pools[i].device is .Some(index) && e.cfg.pools[i].kind == "vram" {
+            e.nvml.dedicated(index)?.free
+        } else {
+            host_available
+        }
+        let most = e.cfg.pools[i].capacity
+        if totals[i] > most { fail ballast.host.ProbeError { detail: "${e.cfg.pools[i].id}: the workloads use more than the capacity" } }
+        let unused = most - totals[i]
+        let has = if seen < unused { seen } else { unused }
+        available.push(has)
+    }
+    ballast.core.Reading { generation, taken_at: now, available, jobs, holds }
+}
+
+pub fn Engine.sweep(mut e: Engine) needs { std.sys.Fs, std.sys.Clock, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } fails { Problem } {
+    let now = std.sys.Clock.now()
+    let failed: Option<str> = try {
+        let reading = observe(mut e, now)?
+        e.core.sweep(reading)?
+        .None
+    } catch {
+        ballast.host.ProbeError { detail } => .Some(detail.clone()),
+        ballast.core.Refusal.InvalidSweep => .Some("the sweep does not add up"),
+        _ => .Some("the sweep was refused"),
+    }
+    if failed is .Some(detail) {
+        e.sweep_error = .Some(detail.clone())
+        fail problem(503, "probe_error", detail)
+    }
+    e.sweep_error = .None
+    e.swept_at = now
+    e.swept_wall = std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+pub fn Engine.thrashing(mut e: Engine) -> Option<str> needs { std.sys.Fs } {
+    if !e.cfg.psi_guard || e.is_fake() { return .None }
+    let p = ballast.host.read_pressure() ?? return .None
+    let some = p.some_avg10
+    let full = p.full_avg10
+    e.pressure = .Some(p)
+    if full >= 20.0 {
+        .Some("memory PSI full avg10 $full >= 20.0")
+    } else if some >= 50.0 {
+        .Some("memory PSI some avg10 $some >= 50.0")
+    } else {
+        .None
+    }
+}
+
+pub fn sources(plan: Plan, pool: u64) -> str {
+    let own = plan.recovered[pool] - plan.coming[pool]
+    if plan.coming[pool] == 0 { "evictable $own" } else { "evictable $own, already being freed ${plan.coming[pool]}" }
+}
+
+priv fn shortfall(e: Engine, need: Vec<u64>, plan: Plan) -> str {
+    let out = "infeasible: "
+    let first = true
+    for p in 0..need.len() {
+        if need[p] > 0 {
+            let required = e.cfg.pools[p].floor + need[p]
+            let headroom = e.core.headroom(p)
+            if headroom + plan.recovered[p].to_i64() < required.to_i64() {
+                if !first { out.push("; ") }
+                first = false
+                out.push("${e.cfg.pools[p].id}: need $required bytes, headroom $headroom, ${sources(plan, p)}")
+            }
+        }
+    }
+    if first { out.push("others already wait for this memory") }
+    if plan.outranked.len() > 0 {
+        out.push("; not evicted, as they have a higher priority than ${plan.priority}: ")
+        for i in 0..plan.outranked.len() {
+            if i > 0 { out.push(", ") }
+            out.push(plan.outranked[i])
+        }
+    }
+    out
+}
+
+priv fn gain(e: Engine, at: u64, pool: u64) -> u64 {
+    let j = e.core.jobs[at]
+    if j.used[pool] > j.charge[pool] { j.used[pool] } else { j.charge[pool] }
+}
+
+priv fn earlier(e: Engine, a: u64, b: u64) -> bool {
+    let .Some(pa) = e.proc_at(e.core.jobs[a].lease) else { return false }
+    let .Some(pb) = e.proc_at(e.core.jobs[b].lease) else { return true }
+    let ra = e.cfg.specs[e.procs[pa].spec].priority
+    let rb = e.cfg.specs[e.procs[pb].spec].priority
+    if ra != rb { return ra < rb }
+    if e.core.jobs[a].renewed != e.core.jobs[b].renewed { return e.core.jobs[a].renewed < e.core.jobs[b].renewed }
+    e.procs[pa].wid < e.procs[pb].wid
+}
+
+/// What workloads that have ended by themselves are about to give back. That is believed until `settle_by`:
+/// the memory counters of a cgroup can lag by about 2 s.
+priv fn coming(e: Engine, pool: u64, now: u64, over: Vec<u64>) -> u64 {
+    let sum: u64 = 0
+    for x in e.procs {
+        let noted = x.reason == "exited" && now < x.settle_by
+        if (noted || over.contains(x.lease)) && e.core.job_at(x.lease) is .Some(i) { sum += gain(e, i, pool) }
+    }
+    sum
+}
+
+/// `over` names workloads that have ended by themselves without a record of it so far.
+pub fn Engine.plan(e: Engine, need: Vec<u64>, priority: i64, now: u64, over: Vec<u64>) -> Plan {
+    let deficit: Vec<i64> = []
+    let recovered: Vec<u64> = []
+    let short = false
+    for p in 0..need.len() {
+        let gap = if need[p] == 0 { 0 } else { (e.cfg.pools[p].floor + need[p]).to_i64() - e.core.headroom(p) }
+        deficit.push(if gap > 0 { gap } else { 0 })
+        if gap > 0 { short = true }
+        recovered.push(if gap > 0 { coming(e, p, now, over) } else { 0 })
+    }
+    let before = recovered.clone()
+    let outranked: Vec<str> = []
+    let chosen: Vec<u64> = []
+    if !short { return Plan { victims: chosen, recovered, coming: before, outranked, priority } }
+    let order: Vec<u64> = []
+    for i in 0..e.core.jobs.len() {
+        if e.core.jobs[i].phase != ballast.core.Phase.Running || over.contains(e.core.jobs[i].lease) { continue }
+        let .Some(at) = e.proc_at(e.core.jobs[i].lease) else { continue }
+        let spec = e.procs[at].spec
+        if !e.cfg.specs[spec].evictable { continue }
+        let helps = false
+        for p in 0..need.len() {
+            if deficit[p] > 0 && gain(e, i, p) > 0 { helps = true }
+        }
+        if !helps { continue }
+        if e.cfg.specs[spec].priority > priority {
+            outranked.push(e.procs[at].wid.clone())
+            continue
+        }
+        let slot = order.len()
+        while slot > 0 && earlier(e, i, order[slot - 1]) { slot -= 1 }
+        order.push(i)
+        let k = order.len() - 1
+        while k > slot {
+            order[k] = order[k - 1]
+            k -= 1
+        }
+        order[slot] = i
+    }
+    for i in order {
+        let open = false
+        for p in 0..need.len() {
+            if deficit[p] > recovered[p].to_i64() && gain(e, i, p) > 0 { open = true }
+        }
+        if open {
+            chosen.push(i)
+            for p in 0..need.len() { recovered[p] += gain(e, i, p) }
+        }
+    }
+    let covered = true
+    for p in 0..need.len() {
+        if deficit[p] > recovered[p].to_i64() { covered = false }
+    }
+    if covered {
+        let k = chosen.len()
+        while k > 0 {
+            k -= 1
+            let spare = true
+            for p in 0..need.len() {
+                if recovered[p].to_i64() - gain(e, chosen[k], p).to_i64() < deficit[p] { spare = false }
+            }
+            if spare {
+                for p in 0..need.len() { recovered[p] -= gain(e, chosen[k], p) }
+                let _ = chosen.remove(k) ?? 0
+            }
+        }
+        outranked = []
+    }
+    let victims: Vec<u64> = []
+    for i in chosen { victims.push(e.core.jobs[i].lease) }
+    Plan { victims, recovered, coming: before, outranked, priority }
+}
+
+pub fn Engine.plan_works(e: Engine, need: Vec<u64>, plan: Plan) -> bool {
+    for p in 0..need.len() {
+        if need[p] > 0 && e.core.headroom(p) + plan.recovered[p].to_i64() < (e.cfg.pools[p].floor + need[p]).to_i64() { return false }
+    }
+    true
+}
+
+pub fn Engine.cooling(e: Engine, spec: u64, now: u64) -> Option<u64> {
+    let i = e.endings.len()
+    while i > 0 {
+        i -= 1
+        if e.endings[i].spec == spec && e.endings[i].cooldown > 0 {
+            return if e.endings[i].at + e.endings[i].cooldown > now { .Some(i) } else { .None }
+        }
+    }
+    .None
+}
+
+pub fn Engine.refused(e: Engine, r: ballast.core.Refusal, name: str, owner: str) -> Problem {
+    match r {
+        .UnknownLease => problem(404, "unknown_lease", name),
+        .LeaseOwnerMismatch => problem(409, "lease_owner_mismatch", "lease $name is not owned by '$owner'"),
+        .LeaseExpired => problem(410, "lease_expired", "lease $name expired; it cannot be renewed"),
+        .LeaseStopping => problem(409, "workload_busy", "the workload of lease $name is stopping"),
+        .UnknownHold => problem(404, "unknown_reservation", name),
+        .HoldOwnerMismatch => problem(409, "reservation_owner_mismatch", "reservation $name is not owned by '$owner'"),
+        .HoldExpired => problem(410, "reservation_expired", "reservation $name expired"),
+        .Unsatisfiable(p) => problem(409, "unsatisfiable_charge", "$name can never fit on ${e.cfg.pools[p].id}"),
+        .Short(p) => problem(409, "insufficient_memory", "$name: ${e.cfg.pools[p].id} is short"),
+        .StartInFlight(p) => problem(409, "gate_closed", "$name: another start is in flight on ${e.cfg.pools[p].id}"),
+        .QueueFull => Problem { retry: .Some(1.0), ..problem(503, "queue_full", "too many requests already wait for memory") },
+        .Draining => if e.closed {
+            problem(503, "shutting_down", "the daemon is shutting down; no new workloads are admitted")
+        } else {
+            problem(503, "draining", "a drain is in progress; try again when it is done")
+        },
+        .InvalidSweep | .StaleSweep => problem(503, "probe_error", "the sweep was refused"),
+        .WrongPhase => problem(409, "workload_busy", "$name is changing state"),
+    }
+}
+
+priv fn launch(mut e: Engine, spec: u64, scope: str) -> (u32, u64) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let base = "${ballast.host.CGROUP_ROOT}$scope"
+    try {
+        std.sys.Fs.create_dir_mode(base, 493)?
+    } catch {
+        std.sys.IoError { .. } => fail problem(502, "driver_error", "cannot create workload scope $scope"),
+    }
+    let args: Vec<str> = ["enter", "$base/cgroup.procs", "--"]
+    for a in e.cfg.specs[spec].argv { args.push(a.clone()) }
+    let env: Vec<str> = []
+    let has_path = false
+    for pair in e.cfg.specs[spec].env {
+        if pair.starts_with("PATH=") { has_path = true }
+        env.push(pair.clone())
+    }
+    if !has_path { env.push("PATH=/bin:/usr/bin") }
+    let cmd = std.sys.Command {
+        program: e.self_path.clone()
+        args
+        cwd: e.cfg.specs[spec].cwd.clone()
+        env: .Some(env)
+        stdout: .Capture
+        stderr: .Null
+        timeout_ns: 0
+        raw_win_args: .None
+    }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(cmd, options) ?? fail problem(502, "driver_error", "cannot start the launch helper")
+    let said = std.bytes.Bytes.new()
+    let quiet = try {
+        while child.read_stdout_within(mut said, 5000000000)? > 0 {}
+        said.len() == 0
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let pid = child.pid()
+    if !quiet {
+        (move child).abort()
+        fail problem(502, "start_failed", "scope entry or exec failed: ${e.cfg.specs[spec].argv[0]}")
+    }
+    match move (move child).detach() {
+        .Ok(_) => (),
+        .Err(left) => (move left).child.abort(),
+    }
+    let ticks = ballast.host.start_ticks(pid) ?? .None
+    let group = ballast.host.cgroup_of(pid) ?? .None
+    if ticks is .None || group != .Some(scope.clone()) {
+        fail problem(502, "start_failed", "the workload exited or left its scope while it started")
+    }
+    (pid, ticks ?? 0)
+}
+
+priv fn signal_scope(scope: str) needs { std.sys.Fs, std.sys.Process } {
+    let pids = ballast.host.scope_pids(scope) ?? []
+    for pid in pids {
+        if pid > 1 { std.sys.Process.kill(pid.to_u64(), SIGTERM) ?? () }
+    }
+}
+
+priv fn record_of(kind: str) -> ballast.text.Json {
+    let j = ballast.text.Json.new()
+    j.open()
+    j.key("t")
+    j.text(kind)
+    j
+}
+
+priv fn lease_record(e: Engine, job: ballast.core.Job) -> str fails { StoreError } {
+    let at = e.proc_at(job.lease) ?? fail StoreError { detail: "a lease has no workload" }
+    let p = e.procs[at]
+    let j = record_of("lease")
+    j.key("lease")
+    j.num(job.lease)
+    j.key("wid")
+    j.text(p.wid)
+    j.key("spec")
+    j.text(e.cfg.specs[p.spec].name)
+    j.key("owner")
+    j.text(job.owner)
+    j.key("scope")
+    j.text(p.scope)
+    j.key("charge")
+    j.open_list()
+    for n in job.charge { j.num(n) }
+    j.close_list()
+    j.key("armed")
+    j.num(job.armed)
+    j.key("renewed")
+    j.num(job.renewed)
+    j.key("ttl")
+    j.num(job.ttl)
+    j.key("idle")
+    j.num(job.idle)
+    j.close()
+    (move j).done()
+}
+
+priv fn hold_record(e: Engine, h: ballast.core.Hold) -> str fails { StoreError } {
+    let at = e.note_at(h.id) ?? fail StoreError { detail: "a reservation has no note" }
+    let n = e.notes[at]
+    let j = record_of("hold")
+    j.key("id")
+    j.num(h.id)
+    j.key("pool")
+    j.text(e.cfg.pools[h.pool].id)
+    j.key("bytes")
+    j.num(h.bytes)
+    j.key("owner")
+    j.text(h.owner)
+    j.key("ttl")
+    j.num(h.ttl)
+    j.key("renewed")
+    j.num(h.renewed)
+    j.key("created")
+    j.num(n.created)
+    j.key("label")
+    j.maybe_text(n.label.clone())
+    j.key("cgroup")
+    j.maybe_text(n.cgroup.clone())
+    j.key("pid")
+    j.num((n.pid ?? 0).to_u64())
+    j.key("ticks")
+    j.num(n.ticks)
+    j.key("inode")
+    j.num(n.inode)
+    j.close()
+    (move j).done()
+}
+
+priv fn boot_record(e: Engine) -> str {
+    let head = record_of("boot")
+    head.key("boot")
+    head.text(e.boot)
+    head.key("serial")
+    head.num(e.core.serial)
+    head.close()
+    (move head).done()
+}
+
+priv fn line_of(e: Engine, r: ballast.core.Record) -> str fails { StoreError } {
+    match r {
+        .Serial { .. } => boot_record(e),
+        .Grant { job } => lease_record(e, job)?,
+        .Run { lease } => {
+            let at = e.proc_at(lease) ?? fail StoreError { detail: "a lease has no workload" }
+            "{\"t\":\"run\",\"lease\":$lease,\"pid\":${e.procs[at].pid},\"ticks\":${e.procs[at].ticks}}"
+        },
+        .Renew { lease, at } => "{\"t\":\"renew\",\"lease\":$lease,\"at\":$at}",
+        .Stop { lease } => "{\"t\":\"stop\",\"lease\":$lease}",
+        .End { lease } => "{\"t\":\"end\",\"lease\":$lease}",
+        .Keep { hold } => hold_record(e, hold)?,
+        .Drop { id } => "{\"t\":\"drop\",\"id\":$id}",
+    }
+}
+
+priv fn snapshot(e: Engine) -> Vec<str> fails { StoreError } {
+    let out: Vec<str> = []
+    for r in e.core.records() { out.push(line_of(e, r)?) }
+    out
+}
+
+priv fn commit(mut e: Engine, record: ballast.core.Record) needs { std.sys.Fs } fails { Problem } {
+    try {
+        e.journal.append(line_of(e, record)?)?
+    } catch {
+        StoreError { detail } => fail problem(503, "state_store_error", detail),
+    }
+    if e.journal.bytes > e.journal.compact_at && e.core.reflects(record) {
+        let kept: Option<Vec<str>> = try { .Some(snapshot(e)?) } catch { StoreError { .. } => .None }
+        if kept is .Some(lines) { e.journal.compact(lines) }
+    }
+}
+
+priv fn grant_lease(mut e: Engine, w: Want, now: u64) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } fails { Problem } {
+    let id = w.ticket
+    let name = lease_name(id)
+    let wid = "${e.cfg.specs[w.spec].name[..if e.cfg.specs[w.spec].name.len() > 48 { 48 } else { e.cfg.specs[w.spec].name.len() }]}-${ballast.text.hex12(id)}"
+    let zero: Vec<u64> = []
+    for _ in e.cfg.pools { zero.push(0) }
+    let job = ballast.core.Job { lease: id, owner: w.owner.clone(), phase: .Reserved, charge: w.need.clone(), used: zero, armed: now, renewed: now, ttl: w.ttl, idle: w.idle }
+    try {
+        e.core.grant_job(w.ticket, job)?
+        e.core.start_job(id)?
+    } catch {
+        r => {
+            let _ = e.core.stop_job(id) ?? ()
+            let _ = e.core.job_gone(id, 0) ?? ()
+            fail e.refused(r, wid, w.owner)
+        },
+    }
+    let scope = if e.is_fake() { "" } else { "${e.parent}/$wid" }
+    e.procs.push(Proc { lease: id, wid: wid.clone(), spec: w.spec, scope: scope.clone() })
+    let at = e.procs.len() - 1
+    let failed: Option<Problem> = try {
+        commit(mut e, .Grant(e.core.jobs[e.core.job_at(id) ?? 0].clone()))?
+        if !e.is_fake() {
+            let started = launch(mut e, w.spec, scope)?
+            e.procs[at].pid = started.0
+            e.procs[at].ticks = started.1
+            e.procs[at].ours = true
+        }
+        e.core.job_started(id) ?? ()
+        commit(mut e, .Run(id))?
+        .None
+    } catch {
+        Problem { status, code, message, details, retry } => .Some(Problem { status, code: code.clone(), message: message.clone(), details: details.clone(), retry }),
+    }
+    if failed is .Some(p) {
+        e.begin_stop(id, "start_failed", "", "", "")
+        fail Problem { status: p.status, code: p.code.clone(), message: "$wid: ${p.message}", details: p.details.clone(), retry: p.retry }
+    }
+    audit("event=lease.acquire lease_id=$name workload_id=$wid owner=${w.owner}")
+    let j = ballast.text.Json.new()
+    j.open()
+    j.key("workload_id")
+    j.text(wid)
+    j.key("lease")
+    write_lease(mut j, e, at, std.sys.Clock.now())
+    j.key("evicted")
+    j.open_list()
+    for v in w.evicted { j.text(v) }
+    j.close_list()
+    j.key("plan")
+    j.null()
+    j.close()
+    Reply { status: 201, body: (move j).done() }
+}
+
+priv fn grant_hold(mut e: Engine, w: Want, now: u64) -> Reply needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Problem } {
+    let id = w.ticket
+    let name = hold_name(id)
+    let target = w.target.clone() ?? Claim {}
+    try {
+        e.core.grant_hold(w.ticket, ballast.core.Hold { id, owner: w.owner.clone(), pool: w.pool, bytes: w.bytes, ttl: w.ttl, renewed: now })?
+    } catch {
+        r => fail e.refused(r, name, w.owner),
+    }
+    e.notes.push(Note { id, label: w.label.clone(), created: now, cgroup: target.cgroup.clone(), pid: if target.pid == 0 { .None } else { .Some(target.pid) }, ticks: target.ticks, inode: target.inode })
+    let at = e.notes.len() - 1
+    try {
+        commit(mut e, .Keep(e.core.holds[e.core.hold_at(id) ?? 0].clone()))?
+    } catch {
+        Problem { status, code, message, .. } => {
+            e.core.holds.retain({ h => h.id != id })
+            e.notes.truncate(at)
+            fail problem(status, code, message)
+        },
+    }
+    audit("event=reservation.create reservation_id=$name owner=${w.owner} bytes=${w.bytes}")
+    let j = ballast.text.Json.new()
+    j.open()
+    j.key("reservation")
+    write_hold(mut j, e, at, std.sys.Clock.now())
+    j.key("evicted")
+    j.open_list()
+    for v in w.evicted { j.text(v) }
+    j.close_list()
+    j.key("plan")
+    j.null()
+    j.close()
+    Reply { status: 201, body: (move j).done() }
+}
+
+/// The last moment at which a stop still leaves the grace period and the time to verify it, whichever workloads this
+/// request comes to choose. What an exited workload frees can change that choice at any time.
+priv fn last_call(e: Engine, w: Want, priority: i64, now: u64, end: u64) -> u64 {
+    if w.is_lease && e.cooling(w.spec, now) is .Some(_) { return end }
+    let takes: u64 = 0
+    for p in e.procs {
+        let spec = e.cfg.specs[p.spec]
+        let allowed = if w.approved is .Some(names) { names.contains(p.wid) } else { true }
+        if p.reason.len() == 0 && spec.evictable && spec.priority <= priority && allowed && e.core.job_at(p.lease) is .Some(i) {
+            for k in 0..w.need.len() {
+                if w.need[k] > 0 && gain(e, i, k) > 0 && spec.grace + VERIFY_TIME > takes { takes = spec.grace + VERIFY_TIME }
+            }
+        }
+    }
+    if end > takes { end - takes } else { 0 }
+}
+
+/// A service manager may send SIGTERM to the daemon and its workloads at once, so at a shutdown only an exit code or
+/// another signal shows that a workload had ended by itself.
+priv fn ended_before(exit: Option<Exit>) -> bool {
+    if exit is .Some(x) { x.signal != .Some(SIGTERM.to_u64()) } else { false }
+}
+
+/// A workload that has already ended by itself is recorded as exited, whatever asked for the stop.
+pub fn Engine.begin_stop(mut e: Engine, lease: u64, asked: str, cause_kind: str, cause_id: str, cause_spec: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let .Some(at) = e.proc_at(lease) else { return }
+    if e.procs[at].reason.len() > 0 { return }
+    let late = has_exited(e, at) && (asked == "owner" || asked == "expired" || asked == "evicted" || asked == "drain" || (asked == "shutdown" && ended_before(e.procs[at].exit)))
+    let reason = if late { "exited" } else { asked.clone() }
+    e.procs[at].reason = reason.clone()
+    if !late {
+        e.procs[at].cause_kind = cause_kind.clone()
+        e.procs[at].cause_id = cause_id.clone()
+        e.procs[at].cause_spec = cause_spec.clone()
+    }
+    e.core.stop_job(lease) ?? ()
+    commit(mut e, .Stop(lease)) ?? ()
+    audit("event=workload.stop lease_id=${lease_name(lease)} workload_id=${e.procs[at].wid} reason=$reason")
+    if !e.is_fake() { signal_scope(e.procs[at].scope) }
+    let now = std.sys.Clock.now()
+    e.procs[at].stop_by = now + e.cfg.specs[e.procs[at].spec].grace
+    e.procs[at].reap_by = now + REAP_TIME
+    e.procs[at].settle_by = now + SETTLE_TIME
+    e.procs[at].backoff = 250000
+    e.procs[at].look_at = now
+}
+
+priv fn shortage(e: Engine, w: Want, p: u64, now: u64) -> str {
+    let j = ballast.text.Json.new()
+    j.open_list()
+    j.open()
+    j.key("pool")
+    j.text(e.cfg.pools[p].id)
+    j.key("requested_bytes")
+    j.num(w.bytes)
+    j.key("admissible_bytes")
+    let left = e.core.headroom(p) - e.cfg.pools[p].floor.to_i64()
+    j.int(if left > 0 { left } else { 0 })
+    j.key("waited_s")
+    j.float(ballast.text.seconds((now - w.since).to_i64()))
+    j.key("retry_after_s")
+    j.float(1.0)
+    j.close()
+    j.close_list()
+    (move j).done()
+}
+
+priv fn relief(e: Engine, need: Vec<u64>) -> bool {
+    for j in e.core.jobs {
+        if j.phase == ballast.core.Phase.Stopping || j.phase == ballast.core.Phase.Starting {
+            for p in 0..need.len() {
+                if need[p] > 0 && j.charge[p] > 0 { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn evicted_details(e: Engine, at: u64, left: u64) -> str {
+    let x = e.endings[at]
+    let j = ballast.text.Json.new()
+    j.open_list()
+    j.open()
+    j.key("workload")
+    j.text(e.cfg.specs[x.spec].name)
+    j.key("workload_id")
+    j.text(x.wid)
+    j.key("reason")
+    j.text(x.reason)
+    j.key("retry_after_s")
+    if left == 0 { j.null() } else { j.float(ballast.text.seconds(left.to_i64())) }
+    j.key("evicted_for")
+    write_cause(mut j, x)
+    j.close()
+    j.close_list()
+    (move j).done()
+}
+
+/// When to look at a request again: after 250 ms, or at its next deadline if that is earlier. As nothing is granted
+/// after `deadline`, there is a look shortly before it too.
+priv fn due(w: Want) -> u64 {
+    let at = w.looked + 250000000
+    let final = if w.deadline > LAST_TRY { w.deadline - LAST_TRY } else { 0 }
+    if final > w.looked && final < at { at = final }
+    if w.deadline > w.looked && w.deadline < at { at = w.deadline }
+    if w.held_until > w.looked && w.held_until < at { at = w.held_until }
+    at
+}
+
+/// Why this request may not stop `victims`: its cooldown, or victims that it did not approve.
+priv fn barred(e: Engine, w: Want, label: str, victims: Vec<u64>, now: u64) -> Option<Problem> {
+    if w.is_lease && e.cooling(w.spec, now) is .Some(at) {
+        let left = e.endings[at].at + e.endings[at].cooldown - now
+        let whom = ""
+        for v in victims {
+            if e.proc_at(v) is .Some(i) {
+                if whom.len() > 0 { whom.push(", ") }
+                whom.push(e.procs[i].wid)
+            }
+        }
+        return .Some(Problem {
+            status: 409
+            code: "recently_evicted"
+            message: "${e.endings[at].wid} was stopped to free memory. Until its cooldown ends it starts only if it fits, and now it would stop $whom."
+            details: evicted_details(e, at, left)
+            retry: .Some(ballast.text.seconds(left.to_i64()))
+        })
+    }
+    if w.approved is .Some(names) {
+        let extra = ""
+        for v in victims {
+            if e.proc_at(v) is .Some(i) {
+                let fine = false
+                for n in names {
+                    if n == e.procs[i].wid { fine = true }
+                }
+                if !fine {
+                    if extra.len() > 0 { extra.push(", ") }
+                    extra.push(e.procs[i].wid)
+                }
+            }
+        }
+        if extra.len() > 0 { return .Some(problem(409, "eviction_not_approved", "$label: this would stop $extra, which the request did not approve; plan again")) }
+    }
+    .None
+}
+
+priv fn attempt(mut e: Engine, mut w: Want) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } fails { Problem } {
+    let label = if w.is_lease { "${e.cfg.specs[w.spec].name}-${ballast.text.hex12(w.ticket)}" } else { hold_name(w.ticket) }
+    if e.core.draining && w.is_lease { fail e.refused(.Draining, label, w.owner) }
+    try {
+        e.core.satisfiable(w.need)?
+    } catch {
+        ballast.core.Refusal.Unsatisfiable(p) => {
+            let most = e.cfg.pools[p].capacity - e.cfg.pools[p].floor
+            fail problem(409, "unsatisfiable_charge", if w.is_lease {
+                "$label charges ${w.need[p]} bytes on ${e.cfg.pools[p].id}; at most $most can ever be admitted"
+            } else {
+                "reservation $label asks ${w.bytes} bytes on ${e.cfg.pools[p].id}; at most $most can ever be reserved"
+            })
+        },
+        r => fail e.refused(r, label, w.owner),
+    }
+    if w.target is .None && (w.cgroup is .Some(_) || w.pid is .Some(_)) { w.target = .Some(resolve(w.cgroup, w.pid)?) }
+    if e.core.draining { fail e.refused(.Draining, label, w.owner) }
+    if e.thrashing() is .Some(why) { fail problem(503, "memory_thrashing", "admission blocked: $why") }
+    e.sweep()?
+    if w.target is .Some(target) { e.refuse_overlap(target, w.ticket)? }
+    let now = std.sys.Clock.now()
+    let short: Option<u64> = try {
+        e.core.admissible(w.ticket, w.need)?
+        .None
+    } catch {
+        ballast.core.Refusal.Short(p) => .Some(p),
+        r => fail e.refused(r, label, w.owner),
+    }
+    let spent = w.queued && w.victims.len() == 0 && now >= w.deadline
+    let .Some(pool) = short else {
+        if spent {
+            fail Problem {
+                status: 409
+                code: "insufficient_memory"
+                message: "$label: the memory was not free before the wait was over"
+                details: if w.is_lease { "[]" } else { shortage(e, w, w.pool, now) }
+            }
+        }
+        return .Some(if w.is_lease { grant_lease(mut e, w, now)? } else { grant_hold(mut e, w, now)? })
+    }
+    e.watch_processes()
+    let longest = if w.since + e.cfg.admission > w.patience { w.since + e.cfg.admission } else { w.patience }
+    let behind = e.core.waits_behind(w.ticket, w.need)
+    let priority: i64 = if w.is_lease { e.cfg.specs[w.spec].priority } else { 0 }
+    let plan = if behind || !w.evict || w.victims.len() > 0 || spent { Plan { victims: [], recovered: w.need.map({ _ => 0 }), coming: w.need.map({ _ => 0 }), outranked: [], priority } } else { e.plan(w.need, priority, now, []) }
+    if plan.coming.any({ n => n > 0 }) && e.plan_works(w.need, plan) {
+        let alone = e.plan(w.need, priority, NEVER, [])
+        if alone.victims != plan.victims || !e.plan_works(w.need, alone) {
+            let last = last_call(e, w, priority, now, longest)
+            if w.held_until == 0 { w.held_until = now + SETTLE_TIME }
+            if last < w.held_until { w.held_until = last }
+            if now < w.held_until { plan.victims = [] } else { plan = alone }
+        }
+    } else {
+        w.held_until = 0
+    }
+    if plan.victims.len() > 0 && e.plan_works(w.need, plan) {
+        if barred(e, w, label, plan.victims, now) is .Some(p) { fail p }
+        if !w.queued {
+            try {
+                e.core.enqueue(ballast.core.Ticket { id: w.ticket, need: w.need.clone(), deadline: w.since + e.cfg.admission })?
+            } catch {
+                r => fail e.refused(r, label, w.owner),
+            }
+            w.queued = true
+        }
+        w.deadline = longest
+        for v in plan.victims {
+            w.victims.push(v)
+            e.begin_stop(v, "evicted", if w.is_lease { "workload" } else { "reservation" }, label, if w.is_lease { e.cfg.specs[w.spec].name.clone() } else { "" })
+            if e.proc_at(v) is .Some(i) && e.procs[i].reason == "evicted" { w.evicted.push(e.procs[i].wid.clone()) }
+        }
+        return .None
+    }
+    let freed = relief(e, w.need) && !(behind && w.patience > w.since)
+    let helped = freed || (behind && w.patience > now)
+    let until = if helped { longest } else { w.patience }
+    if !spent && now < until && (helped || w.patience > now) {
+        if !w.queued {
+            try {
+                e.core.enqueue(ballast.core.Ticket { id: w.ticket, need: w.need.clone(), deadline: until })?
+            } catch {
+                r => fail e.refused(r, label, w.owner),
+            }
+            w.queued = true
+        }
+        w.deadline = if freed { longest } else { w.patience }
+        return .None
+    }
+    if w.victims.len() > 0 && relief(e, w.need) { fail problem(409, "eviction_failed", "$label: the release of a stopped workload could not be verified in time") }
+    fail Problem {
+        status: 409
+        code: "insufficient_memory"
+        message: "$label: ${shortfall(e, w.need, plan)}"
+        details: if w.is_lease { "[]" } else { shortage(e, w, pool, now) }
+    }
+}
+
+pub fn Engine.ask(mut e: Engine, move w: Want) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } {
+    let want = move w
+    want.ticket = e.core.issue(salt())
+    want.looked = std.sys.Clock.now()
+    let reply: Option<Reply> = try {
+        attempt(mut e, mut want)?
+    } catch {
+        p => .Some(p.reply()),
+    }
+    if reply is .None {
+        e.wants.push(move want)
+    } else {
+        e.core.dequeue(want.ticket)
+    }
+    reply
+}
+
+pub fn Engine.pump(mut e: Engine, force: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } {
+    if e.wants.len() == 0 { return }
+    let kept: Vec<Want> = []
+    let todo = std.mem.replace(mut e.wants, [])
+    for w in move todo {
+        let want = move w
+        let now = std.sys.Clock.now()
+        if !force && now < due(want) {
+            kept.push(move want)
+            continue
+        }
+        let reply: Option<Reply> = try {
+            attempt(mut e, mut want)?
+        } catch {
+            p => .Some(p.reply()),
+        }
+        if reply is .Some(r) {
+            e.core.dequeue(want.ticket)
+            e.answers.push(Answer { conn: want.conn, reply: r })
+        } else {
+            want.looked = now
+            kept.push(move want)
+        }
+    }
+    e.wants = kept
+}
+
+pub fn Engine.forget(mut e: Engine, conn: u64) {
+    let gone: Vec<u64> = []
+    for w in e.wants {
+        if w.conn == conn { gone.push(w.ticket) }
+    }
+    for t in gone { e.core.dequeue(t) }
+    e.wants.retain({ w => w.conn != conn })
+}
+
+priv fn finish(mut e: Engine, at: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } {
+    let lease = e.procs[at].lease
+    let verified = std.sys.Clock.now()
+    let owner = if e.core.job_at(lease) is .Some(i) { e.core.jobs[i].owner.clone() } else { "" }
+    e.sweep() ?? ()
+    let summary = summary_text(e, at, "stopped")
+    e.core.job_gone(lease, verified) ?? ()
+    let p = e.procs.remove(at) ?? return
+    commit(mut e, .End(lease)) ?? ()
+    let reason = p.reason.clone()
+    let exit: Option<Exit> = if reason == "exited" { p.exit } else { .None }
+    audit("event=workload.released lease_id=${lease_name(lease)} workload_id=${p.wid} reason=$reason${exit_note(exit)}")
+    let cooldown: u64 = 0
+    if reason == "evicted" && e.cfg.cooldown > 0 {
+        cooldown = e.cfg.cooldown
+        if e.cooling(p.spec, verified) is .Some(before) { cooldown = e.endings[before].cooldown * 2 }
+        if cooldown > LONGEST_COOLDOWN && e.cfg.cooldown < LONGEST_COOLDOWN { cooldown = LONGEST_COOLDOWN }
+    }
+    if e.endings.len() >= KEPT_ENDINGS {
+        let oldest = e.endings[0].lease
+        e.endings.retain({ x => x.lease != oldest })
+    }
+    e.endings.push(Ending {
+        spec: p.spec
+        wid: p.wid.clone()
+        lease
+        owner
+        reason
+        at: verified
+        cooldown
+        cause_kind: p.cause_kind.clone()
+        cause_id: p.cause_id.clone()
+        cause_spec: p.cause_spec.clone()
+        exit
+    })
+    let last = e.endings[e.endings.len() - 1]
+    let body = if last.reason == "exited" { exited_text(e, last.lease, last.wid, last.spec, last.owner, last.exit) } else { summary }
+    for c in p.waiters { e.answers.push(Answer { conn: c, reply: Reply { status: 200, body: body.clone() } }) }
+}
+
+/// The owner of a workload that has ended by itself need not wait until its memory is free. The charge stays until then.
+priv fn tell_waiters(mut e: Engine, at: u64) {
+    let p = e.procs[at]
+    let owner = if e.core.job_at(p.lease) is .Some(i) { e.core.jobs[i].owner.clone() } else { "" }
+    let body = exited_text(e, p.lease, p.wid, p.spec, owner, p.exit)
+    for c in p.waiters { e.answers.push(Answer { conn: c, reply: Reply { status: 200, body: body.clone() } }) }
+    e.procs[at].waiters = []
+}
+
+priv fn exit_note(exit: Option<Exit>) -> str {
+    let .Some(x) = exit else { return "" }
+    if x.code is .Some(n) { return " exit_code=$n" }
+    if x.signal is .Some(n) { " signal=$n" } else { "" }
+}
+
+pub fn Engine.reap(mut e: Engine) needs { Reap } {
+    loop {
+        let status: i32 = 0
+        let pid = Reap.any(-1, mut status, 1)
+        if pid <= 0 { return }
+        for i in 0..e.procs.len() {
+            if e.procs[i].ours && e.procs[i].exit is .None && e.procs[i].pid == pid.to_u32() { e.procs[i].exit = .Some(exit_of(status)) }
+        }
+    }
+}
+
+pub fn Engine.look_at_stops(mut e: Engine) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } {
+    let any = false
+    let i: u64 = 0
+    while i < e.procs.len() {
+        let now = std.sys.Clock.now()
+        if e.procs[i].reason.len() == 0 || e.procs[i].look_at > now {
+            i += 1
+            continue
+        }
+        let scope = e.procs[i].scope.clone()
+        let state = if e.is_fake() { ballast.host.ScopeState.Removed } else { ballast.host.scope_state(scope) ?? ballast.host.ScopeState.Pinned }
+        let unread = awaits_status(e, i, now)
+        if state == ballast.host.ScopeState.Released && !unread {
+            let gone = try {
+                std.sys.Fs.remove("${ballast.host.CGROUP_ROOT}$scope")?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if gone { state = .Removed }
+        }
+        if !unread && state == ballast.host.ScopeState.Removed {
+            finish(mut e, i)
+            any = true
+            continue
+        }
+        if e.procs[i].reason == "exited" && !unread && e.procs[i].waiters.len() > 0 { tell_waiters(mut e, i) }
+        if state == ballast.host.ScopeState.Populated && now >= e.procs[i].stop_by && !e.procs[i].killed {
+            ballast.host.put("${ballast.host.CGROUP_ROOT}$scope/cgroup.kill", "1") ?? ()
+            e.procs[i].killed = true
+            e.procs[i].backoff = 250000
+        }
+        e.procs[i].look_at = now + e.procs[i].backoff
+        if e.procs[i].backoff < 50000000 { e.procs[i].backoff *= 2 }
+        i += 1
+    }
+    any
+}
+
+pub fn Engine.expire(mut e: Engine) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    let any = false
+    let expired = e.core.expire_holds(now)
+    e.notes.retain({ n => e.core.hold_at(n.id) is .Some(_) })
+    for h in expired {
+        any = true
+        let id = h.id
+        commit(mut e, .Drop(id)) ?? ()
+        audit("event=reservation.expire reservation_id=${hold_name(id)} owner=${h.owner}")
+    }
+    for lease in e.core.expired_jobs(now) {
+        any = true
+        e.begin_stop(lease, "expired", "", "", "")
+    }
+    any
+}
+
+/// Refuses new work for good and stops every workload; reservations stay in the journal.
+pub fn Engine.shut_down(mut e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    e.core.draining = true
+    e.closed = true
+    e.leaving = true
+    let leases: Vec<u64> = []
+    for p in e.procs { leases.push(p.lease) }
+    for lease in leases { e.begin_stop(lease, "shutdown", "", "", "") }
+}
+
+/// True when no workload is left, or when those left did not go within `LAST_LOOK` after their grace period.
+/// The journal still names the latter, so that the next start ends them.
+pub fn Engine.is_down(e: Engine, now: u64) -> bool {
+    for p in e.procs {
+        if now < p.stop_by + LAST_LOOK { return false }
+    }
+    true
+}
+
+/// The leases whose workload has ended by itself without a record of it so far.
+pub fn Engine.unnoticed(e: Engine) -> Vec<u64> needs { std.sys.Fs } {
+    let over: Vec<u64> = []
+    for i in 0..e.procs.len() {
+        if e.procs[i].reason.len() == 0 && has_exited(e, i) { over.push(e.procs[i].lease) }
+    }
+    over
+}
+
+pub fn Engine.watch_processes(mut e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    for lease in e.unnoticed() { e.begin_stop(lease, "exited", "", "", "") }
+}
+
+pub fn Engine.next_wake(e: Engine) -> u64 {
+    let at = e.next_sweep
+    for p in e.procs {
+        if p.reason.len() > 0 && p.look_at < at { at = p.look_at }
+    }
+    for j in e.core.jobs {
+        let due = j.expires()
+        if j.phase != ballast.core.Phase.Stopping && due != 0 && due < at { at = due }
+    }
+    for h in e.core.holds {
+        if h.expires() < at { at = h.expires() }
+    }
+    for w in e.wants {
+        if due(w) < at { at = due(w) }
+    }
+    at
+}
+
+priv fn evicted_problem(e: Engine, lease: u64, owner: str, now: u64) -> Option<Problem> {
+    for i in 0..e.endings.len() {
+        if e.endings[i].lease == lease && e.endings[i].reason == "evicted" && e.endings[i].owner == owner {
+            let until = e.endings[i].at + e.endings[i].cooldown
+            let left = if until > now { until - now } else { 0 }
+            let cause = if e.endings[i].cause_id.len() > 0 { " for ${e.endings[i].cause_kind} ${e.endings[i].cause_id}" } else { "" }
+            let later = if left == 0 { "" } else { " Retry after ${(left + SECOND - 1) / SECOND} s." }
+            return .Some(Problem {
+                status: 410
+                code: "lease_evicted"
+                message: "${e.endings[i].wid} was stopped to free memory$cause, which ended lease ${lease_name(lease)}. Do not start it again right away.$later"
+                details: evicted_details(e, i, left)
+                retry: if left == 0 { .None } else { .Some(ballast.text.seconds(left.to_i64())) }
+            })
+        }
+    }
+    .None
+}
+
+pub fn Engine.renew_lease(mut e: Engine, name: str, owner: str) -> Reply needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let .Some(id) = ballast.text.parse_id(name, "lease-") else { fail problem(404, "unknown_lease", name) }
+    let now = std.sys.Clock.now()
+    if evicted_problem(e, id, owner, now) is .Some(p) { fail p }
+    try {
+        e.core.renew_job(id, owner, now)?
+    } catch {
+        r => fail e.refused(r, name, owner),
+    }
+    commit(mut e, .Renew { lease: id, at: now })?
+    let .Some(at) = e.proc_at(id) else { fail problem(404, "unknown_lease", name) }
+    let j = ballast.text.Json.new()
+    write_lease(mut j, e, at, now)
+    Reply { status: 200, body: (move j).done() }
+}
+
+priv fn exited_text(e: Engine, lease: u64, wid: str, spec: u64, owner: str, exit: Option<Exit>) -> str {
+    let j = ballast.text.Json.new()
+    j.open()
+    j.key("lease_id")
+    j.text(lease_name(lease))
+    j.key("workload_id")
+    j.text(wid)
+    j.key("spec_name")
+    j.text(e.cfg.specs[spec].name)
+    j.key("owner")
+    j.text(owner)
+    j.key("state")
+    j.text("exited")
+    j.key("already_exited")
+    j.flag(true)
+    j.key("outcome")
+    j.text(outcome_of("exited", exit))
+    j.key("reason")
+    j.text("exited")
+    write_exit(mut j, exit)
+    j.close()
+    (move j).done()
+}
+
+/// A process leaves its cgroup shortly before its parent can read how it ended.
+priv fn awaits_status(e: Engine, at: u64, now: u64) -> bool {
+    let p = e.procs[at]
+    p.reason == "exited" && p.ours && p.exit is .None && now < p.reap_by
+}
+
+priv fn has_exited(e: Engine, at: u64) -> bool needs { std.sys.Fs } {
+    !e.is_fake() && (ballast.host.scope_state(e.procs[at].scope) ?? ballast.host.ScopeState.Populated) != ballast.host.ScopeState.Populated
+}
+
+pub fn Engine.release_lease(mut e: Engine, name: str, owner: str, wait: bool, conn: u64) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let .Some(id) = ballast.text.parse_id(name, "lease-") else { fail problem(404, "unknown_lease", name) }
+    if evicted_problem(e, id, owner, std.sys.Clock.now()) is .Some(p) { fail p }
+    for i in 0..e.endings.len() {
+        if e.endings[i].lease == id && e.endings[i].reason == "exited" {
+            if e.endings[i].owner != owner { fail e.refused(.LeaseOwnerMismatch, name, owner) }
+            let x = e.endings[i]
+            return .Some(Reply { status: 200, body: exited_text(e, x.lease, x.wid, x.spec, x.owner, x.exit) })
+        }
+    }
+    let again = try {
+        e.core.release_job(id, owner)?
+        false
+    } catch {
+        ballast.core.Refusal.LeaseStopping => true,
+        r => fail e.refused(r, name, owner),
+    }
+    let .Some(at) = e.proc_at(id) else { fail problem(404, "unknown_lease", name) }
+    if !again { e.begin_stop(id, "owner", "", "", "") }
+    if e.procs[at].reason == "exited" && !awaits_status(e, at, std.sys.Clock.now()) {
+        let p = e.procs[at]
+        return .Some(Reply { status: 200, body: exited_text(e, id, p.wid, p.spec, owner, p.exit) })
+    }
+    if wait {
+        e.procs[at].waiters.push(conn)
+        .None
+    } else {
+        .Some(Reply { status: 200, body: summary_text(e, at, "stopping") })
+    }
+}
+
+pub fn Engine.renew_hold(mut e: Engine, name: str, owner: str, ttl: Option<u64>) -> Reply needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let .Some(id) = ballast.text.parse_id(name, "rsv-") else { fail problem(404, "unknown_reservation", name) }
+    let now = std.sys.Clock.now()
+    try {
+        e.core.renew_hold(id, owner, ttl, now)?
+    } catch {
+        r => fail e.refused(r, name, owner),
+    }
+    let .Some(at) = e.note_at(id) else { fail problem(404, "unknown_reservation", name) }
+    commit(mut e, .Keep(e.core.holds[e.core.hold_at(id) ?? 0].clone()))?
+    let j = ballast.text.Json.new()
+    write_hold(mut j, e, at, now)
+    Reply { status: 200, body: (move j).done() }
+}
+
+pub fn Engine.attribute_hold(mut e: Engine, name: str, owner: str, cgroup: Option<str>, pid: Option<u32>) -> Reply needs { std.sys.Fs, std.sys.Clock, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } fails { Problem } {
+    let id = ballast.text.parse_id(name, "rsv-") ?? 0
+    let target = resolve(cgroup, pid)?
+    e.refuse_overlap(target, id)?
+    let .Some(i) = e.core.hold_at(id) else { fail problem(404, "unknown_reservation", name) }
+    if e.core.holds[i].owner != owner { fail e.refused(.HoldOwnerMismatch, name, owner) }
+    let now = std.sys.Clock.now()
+    if e.core.holds[i].is_expired(now) { fail e.refused(.HoldExpired, name, owner) }
+    let .Some(at) = e.note_at(id) else { fail problem(404, "unknown_reservation", name) }
+    if e.notes[at].target() is .Some(before) {
+        if !same_target(before, target) {
+            let kind = if before.cgroup is .Some(_) { "cgroup" } else { "pid" }
+            fail problem(409, "reservation_conflict", "reservation $name is already attributed ($kind)")
+        }
+    } else {
+        e.notes[at].aim(target)
+        try {
+            commit(mut e, .Keep(e.core.holds[i].clone()))?
+        } catch {
+            p => {
+                e.notes[at].aim(Claim {})
+                fail p
+            },
+        }
+        e.sweep() ?? ()
+    }
+    let j = ballast.text.Json.new()
+    write_hold(mut j, e, at, std.sys.Clock.now())
+    Reply { status: 200, body: (move j).done() }
+}
+
+pub fn Engine.release_hold(mut e: Engine, name: str, owner: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let .Some(id) = ballast.text.parse_id(name, "rsv-") else { fail problem(404, "unknown_reservation", name) }
+    let .Some(at) = e.note_at(id) else { fail problem(404, "unknown_reservation", name) }
+    let .Some(i) = e.core.hold_at(id) else { fail problem(404, "unknown_reservation", name) }
+    if e.core.holds[i].owner != owner { fail e.refused(.HoldOwnerMismatch, name, owner) }
+    let j = ballast.text.Json.new()
+    write_ended_hold(mut j, e, at, std.sys.Clock.now())
+    let hold = try {
+        e.core.release_hold(id, owner)?
+    } catch {
+        r => fail e.refused(r, name, owner),
+    }
+    let note = e.notes.remove(at) ?? fail problem(404, "unknown_reservation", name)
+    try {
+        commit(mut e, .Drop(id))?
+    } catch {
+        p => {
+            e.core.holds.push(hold)
+            e.notes.push(note)
+            fail p
+        },
+    }
+    audit("event=reservation.release reservation_id=$name owner=$owner")
+    Reply { status: 200, body: (move j).done() }
+}
+
+pub fn Engine.drain(mut e: Engine, conn: u64, close: bool, approved: Option<Vec<str>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    if e.leaving { fail e.refused(.Draining, "", "") }
+    if approved is .Some(names) {
+        let extra: Vec<str> = []
+        for p in e.procs { extra.push(lease_name(p.lease)) }
+        for n in e.notes { extra.push(hold_name(n.id)) }
+        extra.retain({ x => !names.contains(x) })
+        if extra.len() > 0 {
+            extra.sort()
+            let list = ""
+            for i in 0..extra.len() {
+                if i > 0 { list.push(", ") }
+                list.push(extra[i])
+            }
+            fail problem(409, "drain_not_approved", "nothing was drained: also held now: $list")
+        }
+    }
+    e.core.draining = true
+    if close { e.closed = true }
+    let released = ballast.text.Json.new()
+    let reservations = ballast.text.Json.new()
+    let stopped = ballast.text.Json.new()
+    released.open_list()
+    reservations.open_list()
+    stopped.open_list()
+    let leases: Vec<u64> = []
+    for p in e.procs {
+        leases.push(p.lease)
+        released.open()
+        released.key("lease_id")
+        released.text(lease_name(p.lease))
+        released.key("workload_id")
+        released.text(p.wid)
+        released.key("owner")
+        released.text(if e.core.job_at(p.lease) is .Some(i) { e.core.jobs[i].owner.clone() } else { "" })
+        released.close()
+    }
+    let holds: Vec<(u64, str)> = []
+    for h in e.core.holds { holds.push((h.id, h.owner.clone())) }
+    for h in holds {
+        let _ = e.release_hold(hold_name(h.0), h.1)?
+        reservations.text(hold_name(h.0))
+    }
+    released.close_list()
+    reservations.close_list()
+    for lease in leases { e.begin_stop(lease, "drain", "operator", "", "") }
+    for p in e.procs {
+        if p.reason != "exited" { stopped.text(p.wid) }
+    }
+    stopped.close_list()
+    e.drains.push(Drain { conn, close, leases, released: (move released).done(), reservations: (move reservations).done(), stopped: (move stopped).done() })
+}
+
+pub fn Engine.settle_drains(mut e: Engine) {
+    if e.drains.len() == 0 { return }
+    let done: Vec<u64> = []
+    for i in 0..e.drains.len() {
+        let open = false
+        for lease in e.drains[i].leases {
+            if e.core.job_at(lease) is .Some(_) { open = true }
+        }
+        if !open {
+            done.push(e.drains[i].conn)
+            let d = e.drains[i]
+            let body = "{\"ok\":true,\"released_leases\":${d.released},\"released_reservations\":${d.reservations},\"stopped_workloads\":${d.stopped},\"errors\":[]}"
+            e.answers.push(Answer { conn: d.conn, reply: Reply { status: 200, body } })
+        }
+    }
+    e.drains.retain({ d => !done.contains(d.conn) })
+    if e.drains.len() == 0 && !e.closed { e.core.draining = false }
+}
+
+test "a wait status gives an exit code or a signal" {
+    assert exit_of(0).code == .Some(0) && exit_of(0).signal is .None
+    assert exit_of(3 << 8).code == .Some(3) && exit_of(255 << 8).code == .Some(255)
+    assert exit_of(9).signal == .Some(9) && exit_of(9).code is .None
+    assert exit_of(11 + 128).signal == .Some(11) && exit_of(11 + 128).code is .None
+}
+
+test "only an exit code of 0 is a completion" {
+    assert outcome_of("exited", .Some(exit_of(0))) == "completed"
+    assert outcome_of("exited", .Some(exit_of(256))) == "failed"
+    assert outcome_of("exited", .Some(exit_of(15))) == "failed"
+    assert outcome_of("exited", .None) == "failed"
+    assert outcome_of("start_failed", .None) == "failed"
+    for reason in ["evicted", "drain"] { assert outcome_of(reason, .None) == "evicted" }
+    for reason in ["owner", "expired", "recovered", "shutdown"] { assert outcome_of(reason, .None) == "stopped" }
+}

@@ -1,0 +1,400 @@
+namespace ballast.core
+
+pub const NEVER: u64 = 0
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum Phase {
+    Reserved
+    Starting
+    Running
+    Stopping
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct Pool {
+    capacity: u64
+    floor: u64
+    available: u64
+    credit: u64 = 0
+}
+
+@derive(Eq, Ord, Hash)
+pub struct Job {
+    lease: u64
+    owner: str
+    phase: Phase
+    charge: Vec<u64>
+    used: Vec<u64>
+    measured: bool = false
+    armed: u64
+    renewed: u64
+    ttl: u64 = 0
+    idle: u64 = 0
+}
+
+@derive(Eq, Ord, Hash)
+pub struct Hold {
+    id: u64
+    owner: str
+    pool: u64
+    bytes: u64
+    used: Option<u64> = .None
+    ttl: u64
+    renewed: u64
+}
+
+@derive(Eq, Ord, Hash)
+pub struct Ticket {
+    id: u64
+    need: Vec<u64>
+    deadline: u64
+}
+
+@derive(Eq, Ord, Hash)
+pub struct Core {
+    pools: Vec<Pool>
+    jobs: Vec<Job> = []
+    holds: Vec<Hold> = []
+    queue: Vec<Ticket> = []
+    queue_limit: u64 = 64
+    serial: u64 = 0
+    generation: u64 = 0
+    observed_at: u64 = 0
+    draining: bool = false
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum Refusal {
+    UnknownLease
+    LeaseOwnerMismatch
+    LeaseExpired
+    LeaseStopping
+    UnknownHold
+    HoldOwnerMismatch
+    HoldExpired
+    Unsatisfiable { pool: u64 }
+    Short { pool: u64 }
+    StartInFlight { pool: u64 }
+    QueueFull
+    Draining
+    InvalidSweep
+    StaleSweep
+    WrongPhase
+}
+
+pub struct Reading {
+    generation: u64
+    taken_at: u64
+    available: Vec<u64>
+    jobs: Vec<JobReading>
+    holds: Vec<HoldReading>
+}
+
+pub struct JobReading {
+    lease: u64
+    used: Vec<u64>
+    measured: bool
+}
+
+@derive(Copy)
+pub struct HoldReading {
+    id: u64
+    used: Option<u64>
+}
+
+priv fn above(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0 }
+}
+
+pub fn Job.debt(j: Job, pool: u64) -> u64 {
+    if j.phase == Phase.Reserved || !j.measured {
+        j.charge[pool]
+    } else {
+        above(j.charge[pool], j.used[pool])
+    }
+}
+
+pub fn Hold.debt(h: Hold, pool: u64) -> u64 {
+    if h.pool != pool {
+        0
+    } else {
+        match h.used {
+            .Some(used) => above(h.bytes, used),
+            .None => h.bytes,
+        }
+    }
+}
+
+pub fn Core.job_debt(c: Core, pool: u64) -> u64 {
+    let sum: u64 = 0
+    for j in c.jobs { sum += j.debt(pool) }
+    sum
+}
+
+pub fn Core.hold_debt(c: Core, pool: u64) -> u64 {
+    let sum: u64 = 0
+    for h in c.holds { sum += h.debt(pool) }
+    sum
+}
+
+pub fn Core.headroom(c: Core, pool: u64) -> i64 {
+    let has = c.pools[pool].available + c.pools[pool].credit
+    has.to_i64() - c.job_debt(pool).to_i64() - c.hold_debt(pool).to_i64()
+}
+
+pub fn Core.satisfiable(c: Core, need: Vec<u64>) fails { Refusal } {
+    for p in 0..need.len() {
+        if need[p] > c.pools[p].capacity - c.pools[p].floor {
+            fail Refusal.Unsatisfiable(p)
+        }
+    }
+}
+
+pub fn Core.fits(c: Core, need: Vec<u64>) fails { Refusal } {
+    for p in 0..need.len() {
+        if need[p] > 0 && c.headroom(p) < (c.pools[p].floor + need[p]).to_i64() {
+            fail Refusal.Short(p)
+        }
+    }
+}
+
+pub fn Core.issue(mut c: Core, salt: u64) -> u64 {
+    c.serial += 1
+    (c.serial << 16) | (salt & 65535)
+}
+
+pub fn Core.job_at(c: Core, lease: u64) -> Option<u64> {
+    for i in 0..c.jobs.len() {
+        if c.jobs[i].lease == lease { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Core.hold_at(c: Core, id: u64) -> Option<u64> {
+    for i in 0..c.holds.len() {
+        if c.holds[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn shares(a: Vec<u64>, b: Vec<u64>) -> bool {
+    for p in 0..a.len() {
+        if a[p] > 0 && b[p] > 0 { return true }
+    }
+    false
+}
+
+pub fn Core.waits_behind(c: Core, ticket: u64, need: Vec<u64>) -> bool {
+    for t in c.queue {
+        if t.id == ticket { return false }
+        if shares(t.need, need) { return true }
+    }
+    false
+}
+
+pub fn Core.enqueue(mut c: Core, move ticket: Ticket) fails { Refusal } {
+    if c.draining { fail Refusal.Draining }
+    if c.queue.len() >= c.queue_limit { fail Refusal.QueueFull }
+    c.queue.push(move ticket)
+}
+
+pub fn Core.dequeue(mut c: Core, ticket: u64) {
+    c.queue.retain({ t => t.id != ticket })
+}
+
+pub fn Core.admissible(c: Core, ticket: u64, need: Vec<u64>) fails { Refusal } {
+    if c.draining { fail Refusal.Draining }
+    c.satisfiable(need)?
+    if c.waits_behind(ticket, need) {
+        for p in 0..need.len() {
+            if need[p] > 0 { fail Refusal.Short(p) }
+        }
+    }
+    c.fits(need)?
+}
+
+pub fn Core.grant_job(mut c: Core, ticket: u64, move job: Job) fails { Refusal } {
+    c.admissible(ticket, job.charge)?
+    c.dequeue(ticket)
+    c.jobs.push(move job)
+}
+
+pub fn Core.grant_hold(mut c: Core, ticket: u64, move hold: Hold) fails { Refusal } {
+    let need: Vec<u64> = []
+    for p in 0..c.pools.len() { need.push(if p == hold.pool { hold.bytes } else { 0 }) }
+    c.admissible(ticket, need)?
+    c.dequeue(ticket)
+    c.holds.push(move hold)
+}
+
+pub fn Core.start_job(mut c: Core, lease: u64) fails { Refusal } {
+    let .Some(at) = c.job_at(lease) else { fail Refusal.UnknownLease }
+    if c.jobs[at].phase != Phase.Reserved { fail Refusal.WrongPhase }
+    for p in 0..c.pools.len() {
+        if c.jobs[at].charge[p] > 0 {
+            for j in c.jobs {
+                if j.phase == Phase.Starting && j.charge[p] > 0 { fail Refusal.StartInFlight(p) }
+            }
+            if c.headroom(p) < c.pools[p].floor.to_i64() { fail Refusal.Short(p) }
+        }
+    }
+    c.jobs[at].phase = Phase.Starting
+}
+
+pub fn Core.job_started(mut c: Core, lease: u64) fails { Refusal } {
+    let .Some(at) = c.job_at(lease) else { fail Refusal.UnknownLease }
+    if c.jobs[at].phase != Phase.Starting { fail Refusal.WrongPhase }
+    c.jobs[at].phase = Phase.Running
+}
+
+pub fn Job.expires(j: Job) -> u64 {
+    let hard = if j.ttl == NEVER { NEVER } else { j.armed + j.ttl }
+    let soft = if j.idle == NEVER { NEVER } else { (if j.renewed > j.armed { j.renewed } else { j.armed }) + j.idle }
+    if hard == NEVER {
+        soft
+    } else if soft == NEVER || hard < soft {
+        hard
+    } else {
+        soft
+    }
+}
+
+pub fn Job.is_expired(j: Job, now: u64) -> bool {
+    let at = j.expires()
+    at != NEVER && now >= at
+}
+
+pub fn Hold.expires(h: Hold) -> u64 {
+    h.renewed + h.ttl
+}
+
+pub fn Hold.is_expired(h: Hold, now: u64) -> bool {
+    now >= h.expires()
+}
+
+priv fn owned_job(c: Core, lease: u64, owner: str) -> u64 fails { Refusal } {
+    let .Some(at) = c.job_at(lease) else { fail Refusal.UnknownLease }
+    if c.jobs[at].owner != owner { fail Refusal.LeaseOwnerMismatch }
+    at
+}
+
+pub fn Core.renew_job(mut c: Core, lease: u64, owner: str, now: u64) fails { Refusal } {
+    let at = owned_job(c, lease, owner)?
+    if c.jobs[at].is_expired(now) { fail Refusal.LeaseExpired }
+    if c.jobs[at].phase == Phase.Stopping { fail Refusal.LeaseStopping }
+    c.jobs[at].renewed = now
+}
+
+pub fn Core.release_job(mut c: Core, lease: u64, owner: str) fails { Refusal } {
+    let at = owned_job(c, lease, owner)?
+    if c.jobs[at].phase == Phase.Stopping { fail Refusal.LeaseStopping }
+    c.jobs[at].phase = Phase.Stopping
+}
+
+pub fn Core.stop_job(mut c: Core, lease: u64) fails { Refusal } {
+    let .Some(at) = c.job_at(lease) else { fail Refusal.UnknownLease }
+    c.jobs[at].phase = Phase.Stopping
+}
+
+pub fn Core.expired_jobs(c: Core, now: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for j in c.jobs {
+        if j.phase != Phase.Stopping && j.is_expired(now) { out.push(j.lease) }
+    }
+    out
+}
+
+pub fn Core.job_gone(mut c: Core, lease: u64, verified_at: u64) fails { Refusal } {
+    let .Some(at) = c.job_at(lease) else { fail Refusal.UnknownLease }
+    if c.jobs[at].phase != Phase.Stopping { fail Refusal.WrongPhase }
+    if c.jobs[at].measured && c.observed_at < verified_at {
+        for p in 0..c.pools.len() { c.pools[p].credit += c.jobs[at].used[p] }
+    }
+    let _ = c.jobs.remove(at) ?? fail Refusal.UnknownLease
+}
+
+priv fn owned_hold(c: Core, id: u64, owner: str) -> u64 fails { Refusal } {
+    let .Some(at) = c.hold_at(id) else { fail Refusal.UnknownHold }
+    if c.holds[at].owner != owner { fail Refusal.HoldOwnerMismatch }
+    at
+}
+
+pub fn Core.renew_hold(mut c: Core, id: u64, owner: str, ttl: Option<u64>, now: u64) fails { Refusal } {
+    let at = owned_hold(c, id, owner)?
+    if c.holds[at].is_expired(now) { fail Refusal.HoldExpired }
+    if ttl is .Some(value) { c.holds[at].ttl = value }
+    c.holds[at].renewed = now
+}
+
+pub fn Core.release_hold(mut c: Core, id: u64, owner: str) -> Hold fails { Refusal } {
+    let at = owned_hold(c, id, owner)?
+    c.holds.remove(at) ?? fail Refusal.UnknownHold
+}
+
+pub fn Core.expire_holds(mut c: Core, now: u64) -> Vec<Hold> {
+    let out: Vec<Hold> = []
+    for h in c.holds {
+        if h.is_expired(now) { out.push(h.clone()) }
+    }
+    c.holds.retain({ h => !h.is_expired(now) })
+    out
+}
+
+pub fn Core.sweep(mut c: Core, r: Reading) fails { Refusal } {
+    if r.generation <= c.generation { fail Refusal.StaleSweep }
+    if r.available.len() != c.pools.len() { fail Refusal.InvalidSweep }
+    let used: Vec<u64> = []
+    for p in 0..c.pools.len() { used.push(0) }
+    for j in r.jobs {
+        if c.job_at(j.lease) is .None { fail Refusal.InvalidSweep }
+        for p in 0..c.pools.len() { used[p] += j.used[p] }
+    }
+    for p in 0..c.pools.len() {
+        if r.available[p] + used[p] > c.pools[p].capacity { fail Refusal.InvalidSweep }
+    }
+    for p in 0..c.pools.len() {
+        c.pools[p].available = r.available[p]
+        c.pools[p].credit = 0
+    }
+    for j in r.jobs {
+        if c.job_at(j.lease) is .Some(at) {
+            c.jobs[at].used = j.used.clone()
+            c.jobs[at].measured = j.measured
+        }
+    }
+    let claimed: Vec<u64> = []
+    for p in 0..c.pools.len() { claimed.push(r.available[p] + used[p]) }
+    for h in r.holds {
+        if c.hold_at(h.id) is .Some(at) { claimed[c.holds[at].pool] += h.used ?? 0 }
+    }
+    for h in r.holds {
+        if c.hold_at(h.id) is .Some(at) {
+            let pool = c.holds[at].pool
+            c.holds[at].used = if claimed[pool] <= c.pools[pool].capacity { h.used } else { .None }
+        }
+    }
+    c.generation = r.generation
+    c.observed_at = r.taken_at
+}
+
+pub fn Core.expired_tickets(c: Core, now: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for t in c.queue {
+        if now >= t.deadline { out.push(t.id) }
+    }
+    out
+}
+
+priv fn measured(capacity: u64, available: u64, used: u64) -> Core {
+    let c = Core { pools: [Pool { capacity, floor: 1, available: 0 }] }
+    c.holds.push(Hold { id: 1, owner: "a", pool: 0, bytes: 3, ttl: 9, renewed: 0 })
+    let good = try { c.sweep(Reading { generation: 1, taken_at: 1, available: [available], jobs: [], holds: [HoldReading { id: 1, used: .Some(used) }] })?; true } catch { _ => false }
+    assert good
+    c
+}
+
+test "a reservation that claims more than the pool can hold is held in full" {
+    assert measured(10, 7, 2).hold_debt(0) == 1
+    assert measured(10, 7, 3).hold_debt(0) == 0
+    assert measured(10, 7, 4).hold_debt(0) == 3
+}

@@ -1,0 +1,170 @@
+namespace ballast.spec
+
+@derive(Eq, Hash)
+pub struct Naming { rule: str = "", holds: u64 = 3, leaves: bool = false }
+
+@derive(Copy, Eq, Hash)
+pub struct Page { space: u32, group: u64 }
+
+priv fn Page.order(p: Page) -> u64 { p.space.to_u64() * 8 + p.group }
+
+@derive(Eq, Hash)
+pub struct NamingState { homes: Vec<u64>, pages: Vec<Page> = [], held: Vec<u64> = [], turned_away: bool = false }
+
+@derive(Copy, Eq, Hash)
+pub enum NamingAction { Allocate { who: u64 }, Move { who: u64, to: u64 }, Name { target: u64 }, Forget { at: u64 } }
+
+const GROUPS: [str; 5] = ["/a", "/a/x", "/b", "/t/w", "/t"]
+const WORKLOAD: u64 = 3
+const PIDS: [u32; 4] = [1, 2, 3, 4]
+const SPACES: [u32; 4] = [1, 1, 1, 4]
+const BODIES: [u64; 4] = [0, 0, 1, 2]
+const FIRSTS: [u64; 3] = [0, 2, 3]
+
+priv fn claim_of(s: NamingState, target: u64) -> ballast.daemon.Claim {
+    if target < 4 {
+        let home = GROUPS[s.homes[BODIES[target]]].clone()
+        for body in 0..3 {
+            if SPACES[FIRSTS[body]] == SPACES[target] && s.homes[body] == WORKLOAD { home = GROUPS[WORKLOAD].clone() }
+        }
+        ballast.daemon.Claim { pid: PIDS[target], ticks: PIDS[target].to_u64(), group: .Some(home), space: SPACES[target] }
+    } else {
+        let path = GROUPS[target - 4].clone()
+        ballast.daemon.Claim { cgroup: .Some(path.clone()), inode: target, group: .Some(path.clone()) }
+    }
+}
+
+priv fn counts(target: u64, page: Page) -> bool {
+    if target < 4 { SPACES[target] == page.space } else { ballast.host.in_scope(GROUPS[page.group], GROUPS[target - 4]) }
+}
+
+priv fn measured(s: NamingState) -> Vec<bool> {
+    let claims: Vec<Option<ballast.daemon.Claim>> = []
+    for t in s.held { claims.push(.Some(claim_of(s, t))) }
+    ballast.daemon.measurable(claims, [GROUPS[WORKLOAD].clone()])
+}
+
+priv fn surely_apart(s: NamingState, target: u64) -> bool {
+    if target < 4 {
+        for body in 0..3 {
+            if SPACES[FIRSTS[body]] == SPACES[target] && s.homes[body] == WORKLOAD { return false }
+        }
+    } else if target - 4 >= WORKLOAD {
+        return false
+    }
+    for other in s.held {
+        if other == target { continue }
+        if (other < 4) != (target < 4) { return false }
+        if target < 4 {
+            if SPACES[other] == SPACES[target] { return false }
+        } else if ballast.host.in_scope(GROUPS[other - 4], GROUPS[target - 4]) || ballast.host.in_scope(GROUPS[target - 4], GROUPS[other - 4]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn credit_is_apart(s: NamingState) -> bool {
+    let apart = true
+    for who in 0..3 {
+        let space = SPACES[FIRSTS[who]]
+        let mapped: u64 = 0
+        let charged: u64 = 0
+        let elsewhere: u64 = 0
+        for page in s.pages {
+            if page.group == WORKLOAD { charged += 1 }
+            if page.space == space {
+                mapped += 1
+                if page.group != WORKLOAD { elsewhere += 1 }
+            }
+        }
+        if ballast.daemon.believable(mapped, charged) > elsewhere { apart = false }
+    }
+    apart
+}
+
+impl verify.Model<NamingState, NamingAction> for Naming {
+    fn init(m: Self, mut out: Vec<NamingState>) {
+        out.push(NamingState { homes: [2, 2, 2] })
+    }
+
+    fn actions(m: Self, s: NamingState, mut out: Vec<NamingAction>) {
+        for who in 0..3 {
+            out.push(.Allocate(who))
+            if m.leaves || s.homes[who] != WORKLOAD {
+                for to in 1..4 {
+                    if to != s.homes[who] { out.push(.Move { who, to }) }
+                }
+            }
+        }
+        if s.held.len() < m.holds {
+            for target in 0..9 { out.push(.Name(target)) }
+        }
+        for at in 0..s.held.len() { out.push(.Forget(at)) }
+    }
+
+    fn step(m: Self, s: NamingState, a: NamingAction) -> Option<NamingState> {
+        let n = s.clone()
+        n.turned_away = false
+        match a {
+            .Allocate { who } => {
+                let page = Page { space: SPACES[FIRSTS[who]], group: s.homes[who] }
+                if s.pages.contains(page) { return .None }
+                let at: u64 = 0
+                while at < n.pages.len() && n.pages[at].order() < page.order() { at += 1 }
+                n.pages.insert(at, page) ?? return .None
+            },
+            .Move { who, to } => n.homes[who] = to,
+            .Name { target } => {
+                let others: Vec<ballast.daemon.Claim> = []
+                for t in s.held { others.push(claim_of(s, t)) }
+                if ballast.daemon.conflict(claim_of(s, target), [GROUPS[WORKLOAD].clone()], others) is .Some(_) {
+                    if s.held.contains(target) || !surely_apart(s, target) { return .None }
+                    n.turned_away = true
+                    return .Some(n)
+                }
+                n.held.push(target)
+                n.held.sort()
+            },
+            .Forget { at } => {
+                let _ = n.held.remove(at) ?? return .None
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(m: Self, s: NamingState, mut broken: Vec<verify.FailureId>) {
+        if m.leaves {
+            judge(m.rule, "CreditIsNotTheWorkloads", credit_is_apart(s), mut broken)
+            return
+        }
+        let seen = measured(s)
+        let once = true
+        for page in s.pages {
+            let times: u64 = if page.group == WORKLOAD { 1 } else { 0 }
+            for i in 0..s.held.len() {
+                if seen[i] && counts(s.held[i], page) { times += 1 }
+            }
+            if times > 1 { once = false }
+        }
+        let apart = !s.turned_away
+        for i in 0..s.held.len() {
+            if !seen[i] && surely_apart(s, s.held[i]) { apart = false }
+        }
+        judge(m.rule, "MemoryCountedOnce", once, mut broken)
+        judge(m.rule, "ApartIsMeasured", apart, mut broken)
+    }
+}
+
+impl verify.Named<NamingAction> for Naming {
+    fn action_name(m: Self, a: NamingAction) -> str {
+        let who: Vec<str> = ["process 1", "its twin 3", "process 4"]
+        let targets: Vec<str> = ["process 1", "its thread 2", "its twin 3", "process 4", "/a", "/a/x", "/b", "/t/w", "/t"]
+        match a {
+            .Allocate { who: w } => "${who[w]} allocates",
+            .Move { who: w, to } => "${who[w]} moves to ${GROUPS[to]}",
+            .Name { target } => "reserve for ${targets[target]}",
+            .Forget { at } => "release $at",
+        }
+    }
+}

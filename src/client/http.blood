@@ -1,0 +1,222 @@
+namespace ballast.client
+
+pub const DEFAULT_URL: str = "http://127.0.0.1:7433"
+pub const MAX_REPLY: u64 = 8388608
+
+pub struct Trouble {
+    exit: u8
+    code: str
+    message: str
+    status: u16 = 0
+    details: Option<std.json.Value> = .None
+}
+
+pub struct Endpoint {
+    addr: std.sys.SocketAddr
+    host: str
+    token: Option<str> = .None
+    timeout: f64 = 30.0
+}
+
+pub struct Answer {
+    status: u16
+    value: std.json.Value
+}
+
+pub struct Exchange {
+    fd: i32
+    host: str
+    outbox: std.bytes.Bytes
+    inbox: std.bytes.Bytes
+    sent: u64 = 0
+    deadline: u64
+}
+
+pub fn invalid(message: str) -> Trouble {
+    Trouble { exit: 2, code: "invalid_argument", message: message.clone() }
+}
+
+pub fn unsupported(message: str) -> Trouble {
+    Trouble { exit: 2, code: "platform_unsupported", message: message.clone() }
+}
+
+priv fn unreachable(host: str, why: str) -> Trouble {
+    Trouble { exit: 3, code: "daemon_unreachable", message: "cannot reach ballastd at http://$host: $why" }
+}
+
+pub fn is_private(ip: std.sys.Ipv4Addr) -> bool {
+    let bits = ip.bits()
+    (bits >> 24) == 127 || (bits >> 22) == 401
+}
+
+pub fn parse_host(host: str, port: u16) -> std.sys.SocketAddr fails { Trouble } {
+    let ip = if host == "localhost" { std.sys.Ipv4Addr.LOCALHOST } else {
+        std.sys.Ipv4Addr.parse(host) ?? fail unsupported("'$host' is not an IPv4 address: this client does not resolve names")
+    }
+    if !is_private(ip) {
+        fail unsupported("$host is neither loopback nor a Tailscale address: this client has no transport encryption and will not send a token there")
+    }
+    std.sys.SocketAddr.v4(ip, port)
+}
+
+pub fn parse_url(url: str) -> Endpoint fails { Trouble } {
+    if url.starts_with("https://") { fail unsupported("https is not supported: this client leaves transport encryption to Tailscale") }
+    if !url.starts_with("http://") { fail invalid("the daemon URL must start with http://, got '$url'") }
+    let rest = url[7..].clone()
+    if rest.ends_with("/") { rest = rest[..rest.len() - 1].clone() }
+    let parts = rest.split(":")
+    if parts.len() > 2 || parts[0].len() == 0 { fail invalid("invalid daemon URL '$url'") }
+    let port = if parts.len() == 2 { std.num.parse_u16(parts[1]) ?? fail invalid("invalid port in '$url'") } else { 80 }
+    Endpoint { addr: parse_host(parts[0], port)?, host: rest }
+}
+
+pub fn first_token(text: str) -> Option<str> fails { Trouble } {
+    let token = text.split(",")[0].clone().trim()
+    if token.len() == 0 { return .None }
+    for i in 0..token.len() {
+        if token.byte(i) <= ' ' || token.byte(i) > '~' { fail invalid("a bearer token must be printable ASCII") }
+    }
+    .Some(token)
+}
+
+pub fn start(e: Endpoint, method: str, path: str, body: Option<str>, timeout: f64) -> Exchange needs { std.sys.Net, std.sys.Clock } fails { Trouble } {
+    let limit = ballast.text.nanos(timeout)
+    let deadline = std.sys.Clock.now() + limit
+    let wait = std.os.Timespec { sec: (limit / 1000000000).to_i64(), nsec: (limit % 1000000000).to_i64() }
+    let fd: Option<i32> = try {
+        .Some(std.os.into_raw(std.sys.Net.connect(e.addr, .Some(wait))?))
+    } catch {
+        std.sys.IoError { kind, .. } => fail unreachable(e.host, kind.message()),
+    }
+    let s = std.os.from_raw(fd ?? -1)
+    std.sys.Net.set_nonblocking(s, true) ?? ()
+    let _ = std.os.into_raw(move s)
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("$method $path HTTP/1.1\r\nhost: ${e.host}\r\naccept: application/json\r\nconnection: close\r\n")
+    if e.token is .Some(t) { out.push_str("authorization: Bearer $t\r\n") }
+    let payload = body ?? ""
+    if body is .Some(_) { out.push_str("content-type: application/json\r\n") }
+    if payload.len() > 0 || method != "GET" { out.push_str("content-length: ${payload.len()}\r\n") }
+    out.push_str("\r\n")
+    out.push_str(payload)
+    Exchange { fd: fd ?? -1, host: e.host.clone(), outbox: out, inbox: std.bytes.Bytes.with_capacity(4096), deadline }
+}
+
+pub fn Exchange.close(mut x: Exchange) needs { std.sys.Net } {
+    if x.fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(x.fd)) }
+    x.fd = -1
+}
+
+pub fn Exchange.writes(x: Exchange) -> bool {
+    x.sent < x.outbox.len()
+}
+
+priv fn parse_answer(x: Exchange, ended: bool) -> Option<Answer> fails { Trouble } {
+    let b = x.inbox
+    let end: Option<u64> = .None
+    let i: u64 = 0
+    while i + 3 < b.len() && end is .None {
+        if b.byte(i) == '\r' && b.byte(i + 1) == '\n' && b.byte(i + 2) == '\r' && b.byte(i + 3) == '\n' { end = .Some(i) }
+        i += 1
+    }
+    let .Some(head) = end else {
+        if ended { fail unreachable(x.host, "it closed the connection without an answer") }
+        return .None
+    }
+    let rows = (b.to_str_range(0, head) ?? fail unreachable(x.host, "the answer is not HTTP")).split("\r\n")
+    let first = rows[0].split(" ")
+    if first.len() < 2 || !first[0].starts_with("HTTP/1.") { fail unreachable(x.host, "the answer is not HTTP") }
+    let status = std.num.parse_u16(first[1]) ?? fail unreachable(x.host, "the answer is not HTTP")
+    let length: Option<u64> = .None
+    for k in 1..rows.len() {
+        let row = rows[k].clone()
+        let colon = row.find_byte_in(0, row.len(), ':')
+        if colon < row.len() && row[..colon].clone().lower() == "content-length" {
+            let text = row[colon + 1..].clone().trim()
+            length = .Some(std.num.parse_u64(text) ?? fail unreachable(x.host, "the answer has a malformed length"))
+        }
+    }
+    let have = b.len() - head - 4
+    if length is .Some(n) {
+        if n > MAX_REPLY { fail unreachable(x.host, "the answer is too large") }
+        if have < n {
+            if ended { fail unreachable(x.host, "it closed the connection within its answer") }
+            return .None
+        }
+        have = n
+    } else if !ended {
+        return .None
+    }
+    let body = b.view_range(head + 4, head + 4 + have).to_vec()
+    let value = if have == 0 { std.json.Value.Null } else { std.json.decode_value_bytes(body, 32) ?? fail unreachable(x.host, "the answer is not JSON") }
+    .Some(Answer { status, value })
+}
+
+pub fn Exchange.advance(mut x: Exchange) -> Option<Answer> needs { std.sys.Net, std.sys.Clock } fails { Trouble } {
+    let ended = false
+    let broken: Option<str> = .None
+    let f = std.os.from_raw(x.fd)
+    try {
+        while x.sent < x.outbox.len() { x.sent += std.sys.Net.send_from(f, x.outbox, x.sent)? }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .WouldBlock) { x.sent = x.outbox.len() }
+        },
+    }
+    try {
+        while !ended && x.inbox.len() <= MAX_REPLY {
+            if std.sys.Net.recv_upto(f, mut x.inbox, 65536)? == 0 { ended = true }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .WouldBlock) { broken = .Some(kind.message()) }
+        },
+    }
+    let _ = std.os.into_raw(move f)
+    let done = parse_answer(x, ended || broken is .Some(_))?
+    if done is .Some(_) { return done }
+    if x.inbox.len() > MAX_REPLY { fail unreachable(x.host, "the answer is too large") }
+    if std.sys.Clock.now() >= x.deadline { fail unreachable(x.host, "timed out") }
+    .None
+}
+
+pub fn send(e: Endpoint, method: str, path: str, body: Option<str>, timeout: f64) -> Answer needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Trouble } {
+    let x = start(e, method, path, body, timeout)?
+    defer x.close()
+    let poll = std.sys.Poll.open() ?? fail unreachable(e.host, "cannot wait for the answer")
+    defer close_poll(mut poll)
+    let ready: Vec<std.sys.PollEvent> = []
+    let interest = std.sys.Interest.of(.Readable).with(.Writable)
+    std.sys.Poll.register(mut poll, x.fd, std.sys.Token { raw: 1 }, interest) ?? fail unreachable(e.host, "cannot wait for the answer")
+    loop {
+        if x.advance()? is .Some(a) { return a }
+        let next = if x.writes() { interest } else { std.sys.Interest.of(.Readable) }
+        std.sys.Poll.modify(mut poll, x.fd, std.sys.Token { raw: 1 }, next) ?? ()
+        let now = std.sys.Clock.now()
+        let left = if x.deadline > now { x.deadline - now } else { 0 }
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(left)) ?? 0
+    }
+}
+
+priv fn close_poll(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    std.sys.Poll.close(mut p) ?? ()
+}
+
+pub fn refusal(a: Answer) -> Trouble {
+    let err = member(a.value, "error")
+    let code = member(err, "code").as_str() ?? "http_${a.status}"
+    let message = member(err, "message").as_str() ?? "HTTP ${a.status}"
+    let details = member(err, "details")
+    let exit: u8 = if a.status == 401 || a.status == 403 { 5 } else if a.status >= 500 { 6 } else { 4 }
+    Trouble { exit, code, message, status: a.status, details: if details.is_null() || details.len() == 0 { .None } else { .Some(details) } }
+}
+
+pub fn call(e: Endpoint, method: str, path: str, body: Option<str>) -> std.json.Value needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Trouble } {
+    call_within(e, method, path, body, e.timeout)?
+}
+
+pub fn call_within(e: Endpoint, method: str, path: str, body: Option<str>, timeout: f64) -> std.json.Value needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Trouble } {
+    let a = send(e, method, path, body, timeout)?
+    if a.status < 200 || a.status > 299 { fail refusal(a) }
+    a.value
+}

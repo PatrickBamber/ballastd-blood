@@ -1,0 +1,141 @@
+namespace ballast.client
+
+const PAIRING: str = "link pairing needs mutual TLS with keys kept by the daemon, and this build has no TLS: reach the other machine through Tailscale and record it with `link connect HOST PORT --name NAME`"
+
+pub struct Link { name: str, host: str, port: u16 }
+
+priv fn config_dir() -> str needs { std.sys.Env } fails { Trouble } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(x) && x.starts_with("/") { return "$x/ballastd-blood" }
+    if std.sys.Env.var("HOME") is .Some(x) && x.starts_with("/") { return "$x/.config/ballastd-blood" }
+    fail invalid("set HOME or XDG_CONFIG_HOME, or give --directory")
+}
+
+pub fn read_links(dir: str) -> Vec<Link> needs { std.sys.Fs } fails { Trouble } {
+    let path = "$dir/links.json"
+    let text = ballast.host.slurp_or_gone(path) ?? fail invalid("cannot read $path")
+    let .Some(found) = text else { return [] }
+    let v = std.json.Value.parse(found) ?? fail invalid("$path is not JSON")
+    let out: Vec<Link> = []
+    for x in items_of(v, "links") {
+        let port = member(x, "port").as_u64() ?? 0
+        let l = Link { name: text_of(x, "name"), host: text_of(x, "host"), port: if port < 65536 { port.to_u16() } else { 0 } }
+        if l.port == 0 || !ballast.text.is_identifier(l.name) { fail invalid("$path has a malformed entry") }
+        let _ = parse_host(l.host, l.port)?
+        out.push(l)
+    }
+    out
+}
+
+priv fn parent_of(dir: str) -> str {
+    let end = dir.len()
+    while end > 1 && dir.byte(end - 1) == '/' { end -= 1 }
+    while end > 0 && dir.byte(end - 1) != '/' { end -= 1 }
+    while end > 1 && dir.byte(end - 1) == '/' { end -= 1 }
+    dir[..end].clone()
+}
+
+test "the parent of a directory" {
+    assert parent_of("/a/b/c") == "/a/b"
+    assert parent_of("/a/b/") == "/a"
+    assert parent_of("/a") == "/"
+    assert parent_of("a") == ""
+}
+
+priv fn write_links(dir: str, links: Vec<Link>) needs { std.sys.Fs } fails { Trouble } {
+    let j = ballast.text.Json.new()
+    j.open()
+    j.key("links")
+    j.open_list()
+    for l in links {
+        j.open()
+        j.key("name")
+        j.text(l.name)
+        j.key("host")
+        j.text(l.host)
+        j.key("port")
+        j.num(l.port.to_u64())
+        j.close()
+    }
+    j.close_list()
+    j.close()
+    let above = parent_of(dir)
+    if above.len() > 0 { std.sys.Fs.make_dir_all(above) ?? fail invalid("cannot create $above") }
+    if !(std.sys.Fs.exists(dir) ?? false) { std.sys.Fs.create_dir_mode(dir, 448) ?? fail invalid("cannot create $dir") }
+    std.sys.Fs.write_atomic("$dir/links.json", (move j).done()) ?? fail invalid("cannot write $dir/links.json")
+}
+
+priv fn probe(l: Link) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Trouble } {
+    let e = Endpoint { addr: parse_host(l.host, l.port)?, host: "${l.host}:${l.port}", timeout: 3.0 }
+    let v = call(e, "GET", "/health", .None)?
+    if text_of(v, "status") != "ok" || member(v, "version").as_str() is .None { fail Trouble { exit: 3, code: "daemon_unreachable", message: "${l.host}:${l.port} does not answer like ballastd" } }
+    text_of(v, "version")
+}
+
+pub fn endpoint_of(name: str) -> Endpoint needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
+    for l in read_links(config_dir()?)? {
+        if l.name == name { return Endpoint { addr: parse_host(l.host, l.port)?, host: "${l.host}:${l.port}" } }
+    }
+    fail invalid("no link named '$name'")
+}
+
+pub fn link(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Trouble } {
+    let a = parse_args(args, 1, ["--directory", "--name", "--fingerprint"], ["--json"], 4)?
+    let verb = if a.words.len() > 0 { a.words[0].clone() } else { "" }
+    let dir = if a.get("--directory") is .Some(d) { d } else { config_dir()? }
+    if verb == "list" && a.words.len() == 1 {
+        let links = read_links(dir)?
+        let j = ballast.text.Json.new()
+        j.open()
+        j.key("links")
+        j.open_list()
+        let human: Vec<str> = ["links: ${links.len()}"]
+        for l in links {
+            let version: Option<str> = try { .Some(probe(l)?) } catch { Trouble { .. } => .None }
+            human.push("  ${padded(l.name, 20)} ${l.host}:${l.port} ${if version is .Some(v) { "reachable version=$v" } else { "unreachable" }}")
+            j.open()
+            j.key("name")
+            j.text(l.name)
+            j.key("host")
+            j.text(l.host)
+            j.key("port")
+            j.num(l.port.to_u64())
+            j.key("reachable")
+            j.flag(version is .Some(_))
+            j.key("version")
+            j.maybe_text(version)
+            j.close()
+        }
+        j.close_list()
+        j.close()
+        print_line(if a.has("--json") { dump(std.json.Value.parse((move j).done()) ?? std.json.Value.Null, true) } else { joined(human, "\n") })
+        return 0
+    }
+    if verb == "connect" && a.words.len() == 3 {
+        if a.get("--fingerprint") is .Some(_) { fail unsupported(PAIRING) }
+        let port = std.num.parse_u16(a.words[2]) ?? fail invalid("invalid port '${a.words[2]}'")
+        if port == 0 { fail invalid("invalid port '0'") }
+        if a.get("--name") is .None { fail invalid("missing option '--name'") }
+        let l = Link { name: a.name("--name", "")?, host: a.words[1].clone(), port }
+        let version = probe(l)?
+        let links = read_links(dir)?
+        let name = l.name.clone()
+        links.retain({ x => x.name != name })
+        links.push(l)
+        write_links(dir, links)?
+        print_line("linked $name to ${a.words[1]}:$port (ballastd $version)")
+        return 0
+    }
+    if (verb == "disconnect" || verb == "unlink") && a.words.len() == 2 {
+        let links = read_links(dir)?
+        let before = links.len()
+        let name = a.words[1].clone()
+        links.retain({ x => x.name != name })
+        if links.len() == before { fail Trouble { exit: 4, code: "unknown_link", message: "no link named '$name'" } }
+        write_links(dir, links)?
+        print_line("forgot $name")
+        return 0
+    }
+    let pairing: Vec<str> = ["accept", "approve", "introduce", "invite", "listen", "pending", "proposals", "revoke", "share-back"]
+    if pairing.contains(verb) { fail unsupported(PAIRING) }
+    fail invalid("usage: ballastd-blood link list | connect HOST PORT --name NAME | disconnect NAME")
+}

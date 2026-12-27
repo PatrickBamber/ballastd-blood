@@ -1,0 +1,222 @@
+namespace ballast.client
+
+const TICK: u64 = 20000000
+
+pub struct Held {
+    prog: str
+    noun: str
+    owner: str
+    path: str
+    id: str
+    every: f64
+    ttl: Option<f64> = .None
+    env: Vec<str> = []
+    unit: Option<str> = .None
+    attribute: bool = false
+    boot: Option<str> = .None
+}
+
+struct Renewal { last: u64, next: u64, lost: Option<str> = .None }
+
+priv fn say(h: Held, text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("ballast ${h.prog}: $text")
+}
+
+priv fn owner_body(h: Held) -> str {
+    "{\"owner\":${quote(h.owner)}}"
+}
+
+priv fn renew(h: Held, e: Endpoint, mut r: Renewal) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+    try {
+        let _ = call(e, "POST", "${h.path}/renew", .Some(owner_body(h)))?
+        r.last = std.sys.Clock.now()
+    } catch {
+        Trouble { status, code, message, .. } => {
+            if status == 401 || status == 403 || status == 404 || status == 409 || status == 410 {
+                r.lost = .Some("$code: $message")
+            } else {
+                say(h, "renew failed: $code: $message")
+                if h.ttl is .Some(ttl) && std.sys.Clock.now() - r.last >= ballast.text.nanos(ttl) {
+                    r.lost = .Some("expired: no successful renewal for ${ttl}s")
+                }
+            }
+        },
+    }
+    r.next = std.sys.Clock.now() + ballast.text.nanos(h.every)
+}
+
+priv fn release(h: Held, e: Endpoint) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+    try {
+        let _ = call(e, "DELETE", h.path, .Some(owner_body(h)))?
+        say(h, "released ${h.id}")
+        true
+    } catch {
+        Trouble { code, message, .. } => {
+            say(h, "release failed: $code: $message")
+            false
+        },
+    }
+}
+
+priv fn unattributed(h: Held, why: str) needs { std.sys.Stdio } {
+    say(h, "${h.id} is unattributed ($why): it stays held in full, on top of whatever the command allocates")
+}
+
+priv fn attribute(h: Held, e: Endpoint, target: str, name: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+    let boot = if h.boot is .Some(b) { ",\"boot_id\":${quote(b)}" } else { "" }
+    let body = "{\"owner\":${quote(h.owner)},$target$boot}"
+    try {
+        let _ = call_within(e, "POST", "${h.path}/attribution", .Some(body), 15.0)?
+        say(h, "attributed ${h.id} to $name")
+    } catch {
+        Trouble { code, message, .. } => unattributed(h, "$code: $message"),
+    }
+}
+
+priv fn last_part(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn exit_of(x: std.sys.Exit) -> u8 {
+    match x {
+        .Code { code } => code,
+        .Signal { number } => 128 + number,
+        .Unknown => 1,
+    }
+}
+
+priv fn environment(extra: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let replaced = false
+        for x in extra {
+            if x.starts_with("${pair.0}=") { replaced = true }
+        }
+        if !replaced { out.push("${pair.0}=${pair.1}") }
+    }
+    for x in extra { out.push(x.clone()) }
+    out
+}
+
+priv fn send_signal(pid: u32, number: i32) needs { std.sys.Process } {
+    std.sys.Process.kill(pid.to_u64(), number) ?? ()
+}
+
+priv fn command_of(h: Held, command: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+    let args: Vec<str> = []
+    for i in 1..command.len() { args.push(command[i].clone()) }
+    std.sys.Command {
+        program: command[0].clone()
+        args
+        cwd: ""
+        env: .Some(environment(h.env))
+        stdout: .Inherit
+        stderr: .Inherit
+        timeout_ns: 0
+        raw_win_args: .None
+    }
+}
+
+priv fn run_command(h: Held, e: Endpoint, command: Vec<str>, signals: std.sys.SignalWatcher, mut r: Renewal) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Env } {
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let child = try {
+        std.sys.spawn_io(command_of(h, command), options)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            say(h, "cannot execute '${command[0]}': ${kind.message()}")
+            return 127
+        },
+    }
+    let pid = child.pid()
+    let pending = h.unit is .Some(_)
+    let give_up = std.sys.Clock.now() + 5000000000
+    if h.attribute && !pending { attribute(h, e, "\"pid\":$pid", "process $pid (without its children)") }
+    loop {
+        if (child.try_wait() ?? .None) is .Some(x) {
+            let _ = (move child).close_exit() ?? x
+            return exit_of(x)
+        }
+        if h.unit is .Some(unit) && pending {
+            let group = ballast.host.cgroup_of(pid) ?? .None
+            if group is .Some(g) && last_part(g) == "$unit.scope" {
+                pending = false
+                attribute(h, e, "\"cgroup\":${quote(g)}", g)
+            } else if std.sys.Clock.now() > give_up {
+                pending = false
+                unattributed(h, "the command did not enter its scope")
+            }
+        }
+        let now = std.sys.Clock.now()
+        if r.lost is .None && now >= r.next {
+            renew(h, e, mut r)
+            if r.lost is .Some(why) {
+                say(h, "${h.noun} lost: $why")
+                send_signal(pid, 15)
+            }
+        }
+        if (std.sys.Signals.wait(signals, .Some(TICK)) ?? .None) is .Some(s) { send_signal(pid, s.number()) }
+    }
+}
+
+priv fn hold_open(h: Held, e: Endpoint, signals: std.sys.SignalWatcher, mut r: Renewal) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals } {
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= r.next {
+            renew(h, e, mut r)
+            if r.lost is .Some(why) {
+                say(h, "${h.noun} lost: $why")
+                return 7
+            }
+            continue
+        }
+        if (std.sys.Signals.wait(signals, .Some(r.next - now)) ?? .None) is .Some(s) { return 128 + s.number().to_u8() }
+    }
+}
+
+pub fn supervise(h: Held, e: Endpoint, command: Vec<str>, signals: std.sys.SignalWatcher) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Env } {
+    let now = std.sys.Clock.now()
+    let r = Renewal { last: now, next: now + ballast.text.nanos(h.every) }
+    let early = std.sys.Signals.try_recv(signals) ?? .None
+    let code: u8 = if early is .Some(s) {
+        128 + s.number().to_u8()
+    } else if command.len() > 0 {
+        run_command(h, e, command, signals, mut r)
+    } else {
+        hold_open(h, e, signals, mut r)
+    }
+    if r.lost is .Some(_) { return 7 }
+    if !release(h, e) && code == 0 { return 6 }
+    code
+}
+
+pub fn new_unit() -> str needs { std.sys.Random } {
+    let out = "ballast-reserve-"
+    for b in std.sys.Random.bytes(16) ?? [] { out.push_hex_u64(b.to_u64(), 2) }
+    out
+}
+
+pub fn scope_prefix(unit: str) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Random } {
+    for literal in [true, false] {
+        let base = ["systemd-run", "--user", "--scope", "--quiet", "--collect"].to_vec()
+        if literal { base.push("--expand-environment=no") }
+        let probe = std.sys.command("systemd-run")
+        for i in 1..base.len() { std.sys.arg(mut probe, base[i]) }
+        std.sys.arg(mut probe, "--unit=${new_unit()}")
+        std.sys.arg(mut probe, "--")
+        std.sys.arg(mut probe, "true")
+        std.sys.timeout(mut probe, 5000000000)
+        let works = try {
+            let o = std.sys.Process.run_status(probe)?
+            !o.timed_out && o.status is .Code { code: 0 }
+        } catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        if works {
+            base.push("--unit=$unit")
+            base.push("--")
+            return .Some(base)
+        }
+    }
+    .None
+}

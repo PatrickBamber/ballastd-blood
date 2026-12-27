@@ -1,0 +1,129 @@
+namespace ballast.spec
+
+const UNIT: u64 = 1073741824
+
+@derive(Eq, Hash)
+pub struct Slot { id: u64, owner: u64, hold: bool, live: bool }
+
+@derive(Eq, Hash)
+pub struct DeskState { core: ballast.core.Core, slots: Vec<Slot> = [] }
+
+@derive(Copy, Eq)
+pub enum DeskAction { Acquire { owner: u64 }, Reserve { owner: u64 }, Renew { at: u64, owner: u64 }, Release { at: u64, owner: u64 }, Drain }
+
+struct Node { state: DeskState, from: u64, by: Option<DeskAction> }
+
+priv fn desk_name(a: DeskAction) -> str {
+    match a {
+        .Acquire { owner } => "acquire:${owner_name(owner)}",
+        .Reserve { owner } => "reserve:${owner_name(owner)}",
+        .Renew { at, owner } => "renew:$at:${owner_name(owner)}",
+        .Release { at, owner } => "release:$at:${owner_name(owner)}",
+        .Drain => "drain",
+    }
+}
+
+priv fn answer_of(r: ballast.core.Refusal) -> u64 {
+    match r {
+        .UnknownLease | .UnknownHold => 404,
+        _ => 409,
+    }
+}
+
+priv fn perform(mut s: DeskState, a: DeskAction) -> u64 {
+    try {
+        match a {
+            .Acquire { owner } => {
+                let id = s.core.issue(0)
+                s.core.grant_job(0, ballast.core.Job { lease: id, owner: owner_name(owner), phase: .Reserved, charge: [2 * UNIT], used: [0], armed: 0, renewed: 0 })?
+                s.core.start_job(id)?
+                s.core.job_started(id)?
+                s.slots.push(Slot { id, owner, hold: false, live: true })
+                201
+            },
+            .Reserve { owner } => {
+                let id = s.core.issue(0)
+                s.core.grant_hold(0, ballast.core.Hold { id, owner: owner_name(owner), pool: 0, bytes: 3 * UNIT, ttl: 9, renewed: 0 })?
+                s.slots.push(Slot { id, owner, hold: true, live: true })
+                201
+            },
+            .Renew { at, owner } => {
+                if s.slots[at].hold { s.core.renew_hold(s.slots[at].id, owner_name(owner), .None, 0)? } else { s.core.renew_job(s.slots[at].id, owner_name(owner), 0)? }
+                200
+            },
+            .Release { at, owner } => {
+                if s.slots[at].hold {
+                    let _ = s.core.release_hold(s.slots[at].id, owner_name(owner))?
+                } else {
+                    s.core.release_job(s.slots[at].id, owner_name(owner))?
+                    s.core.job_gone(s.slots[at].id, 0)?
+                }
+                s.slots[at].live = false
+                200
+            },
+            .Drain => {
+                s.core.jobs = []
+                s.core.holds = []
+                for i in 0..s.slots.len() { s.slots[i].live = false }
+                200
+            },
+        }
+    } catch {
+        r => answer_of(r),
+    }
+}
+
+priv fn desk_actions(s: DeskState, grants: u64) -> Vec<DeskAction> {
+    let out: Vec<DeskAction> = []
+    for o in 0..2 {
+        if s.slots.len() < grants {
+            out.push(.Acquire(o))
+            out.push(.Reserve(o))
+        }
+        for i in 0..s.slots.len() {
+            out.push(.Renew { at: i, owner: o })
+            out.push(.Release { at: i, owner: o })
+        }
+    }
+    out.push(.Drain)
+    out
+}
+
+priv fn after(s: DeskState, a: DeskAction) -> (DeskState, u64) {
+    let n = s.clone()
+    let status = perform(mut n, a)
+    if status >= 400 { n = s.clone() }
+    (n, status)
+}
+
+priv fn step_text(s: DeskState, a: DeskAction) -> str {
+    let (n, status) = after(s, a)
+    "${desk_name(a)}=$status/${n.core.jobs.len()}/${n.core.holds.len()}/${n.core.headroom(0)}"
+}
+
+pub fn walks(grants: u64) -> u8 needs { std.sys.Stdio } {
+    let nodes: Vec<Node> = [Node { state: DeskState { core: ballast.core.Core { pools: [ballast.core.Pool { capacity: 6 * UNIT, floor: UNIT, available: 6 * UNIT }] } }, from: 0, by: .None }]
+    let seen: std.Map<DeskState, bool> = std.Map.new()
+    seen.insert(nodes[0].state.clone(), true)
+    let at: u64 = 0
+    while at < nodes.len() {
+        let path: Vec<str> = []
+        let up = at
+        while nodes[up].by is .Some(a) {
+            path.push(step_text(nodes[nodes[up].from].state, a))
+            up = nodes[up].from
+        }
+        let head = ""
+        for k in 0..path.len() { head.push("${path[path.len() - 1 - k]} ") }
+        for a in desk_actions(nodes[at].state, grants) {
+            ballast.client.print_line("$head${step_text(nodes[at].state, a)}")
+            let (n, _) = after(nodes[at].state, a)
+            if !seen.contains(n) {
+                seen.insert(n.clone(), true)
+                nodes.push(Node { state: n, from: at, by: .Some(a) })
+            }
+        }
+        at += 1
+    }
+    0
+}

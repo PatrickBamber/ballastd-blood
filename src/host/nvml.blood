@@ -1,0 +1,116 @@
+namespace ballast.host
+
+extern service DynLib {
+    fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    fn sym(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+}
+
+@repr(C) @derive(Copy)
+pub struct NvmlRow { pid: u32, used: u64, gpu_instance: u32, compute_instance: u32 }
+
+@repr(C) @derive(Copy)
+pub struct NvmlMemory { version: u32, total: u64, reserved: u64, free: u64, used: u64 }
+
+extern service NvmlCall {
+    @indirect fn plain(fp: u64) -> i32;
+    @indirect fn device_count(fp: u64, mut n: u32) -> i32;
+    @indirect fn device(fp: u64, index: u32, mut handle: u64) -> i32;
+    @indirect fn memory(fp: u64, handle: u64, mut info: NvmlMemory) -> i32;
+    @indirect fn processes(fp: u64, handle: u64, mut n: u32, @ptr mut rows: [NvmlRow]) -> i32;
+}
+
+const RTLD_NOW: i32 = 2
+const NOT_SUPPORTED: i32 = 3
+const NOT_AVAILABLE: u64 = 18446744073709551615
+const MEMORY_V2: u32 = 33554472
+
+@derive(Copy)
+pub struct Nvml {
+    tried: bool = false
+    ready: bool = false
+    f_count: u64 = 0
+    f_device: u64 = 0
+    f_memory: u64 = 0
+    f_processes: u64 = 0
+}
+
+@derive(Copy)
+pub struct GpuUse { pid: u32, bytes: u64 }
+
+pub struct GpuReading {
+    uses: Vec<GpuUse>
+    problem: Option<str>
+}
+
+@derive(Copy)
+pub struct GpuPool { free: u64, total: u64 }
+
+priv fn load(mut n: Nvml) needs { DynLib, NvmlCall } {
+    n.tried = true
+    let lib = DynLib.open(c"libnvidia-ml.so.1", RTLD_NOW)
+    if lib == 0 { return }
+    let f_init = DynLib.sym(lib, c"nvmlInit_v2")
+    n.f_count = DynLib.sym(lib, c"nvmlDeviceGetCount_v2")
+    n.f_device = DynLib.sym(lib, c"nvmlDeviceGetHandleByIndex_v2")
+    n.f_memory = DynLib.sym(lib, c"nvmlDeviceGetMemoryInfo_v2")
+    n.f_processes = DynLib.sym(lib, c"nvmlDeviceGetComputeRunningProcesses_v3")
+    if f_init == 0 || n.f_count == 0 || n.f_device == 0 || n.f_memory == 0 || n.f_processes == 0 { return }
+    n.ready = NvmlCall.plain(f_init) == 0
+}
+
+pub fn Nvml.shared_usage(mut n: Nvml) -> GpuReading needs { DynLib, NvmlCall } {
+    if !n.tried { load(mut n) }
+    let uses: Vec<GpuUse> = []
+    if !n.ready { return GpuReading { uses, problem: .None } }
+    let problem: Option<str> = .None
+    let cards: u32 = 0
+    if NvmlCall.device_count(n.f_count, mut cards) != 0 {
+        return GpuReading { uses, problem: .Some("NVML did not count the devices") }
+    }
+    for index in 0..cards {
+        let handle: u64 = 0
+        if NvmlCall.device(n.f_device, index, mut handle) != 0 {
+            problem = .Some("NVML gave no handle for a device")
+            continue
+        }
+        let info = NvmlMemory { version: MEMORY_V2, total: 0, reserved: 0, free: 0, used: 0 }
+        if NvmlCall.memory(n.f_memory, handle, mut info) != NOT_SUPPORTED { continue }
+        let rows: Vec<NvmlRow> = []
+        for _ in 0..256 { rows.push(NvmlRow { pid: 0, used: 0, gpu_instance: 0, compute_instance: 0 }) }
+        let found: u32 = 256
+        if NvmlCall.processes(n.f_processes, handle, mut found, mut rows) != 0 {
+            problem = .Some("NVML did not list the processes of a device")
+            continue
+        }
+        for i in 0..found.to_u64() {
+            if rows[i].used == NOT_AVAILABLE {
+                problem = .Some("the driver reports no memory figure for some processes")
+            } else {
+                uses.push(GpuUse { pid: rows[i].pid, bytes: rows[i].used })
+            }
+        }
+    }
+    GpuReading { uses, problem }
+}
+
+pub fn Nvml.dedicated(mut n: Nvml, index: u32) -> GpuPool needs { DynLib, NvmlCall } fails { ProbeError } {
+    if !n.tried { load(mut n) }
+    if !n.ready { fail ProbeError { detail: "NVML is not available" } }
+    let handle: u64 = 0
+    if NvmlCall.device(n.f_device, index, mut handle) != 0 { fail ProbeError { detail: "no NVIDIA device $index" } }
+    let info = NvmlMemory { version: MEMORY_V2, total: 0, reserved: 0, free: 0, used: 0 }
+    if NvmlCall.memory(n.f_memory, handle, mut info) != 0 {
+        fail ProbeError { detail: "NVIDIA device $index has no memory of its own" }
+    }
+    GpuPool { free: info.free, total: info.total }
+}
+
+pub fn lower_of(a: GpuReading, b: GpuReading) -> GpuReading {
+    let uses: Vec<GpuUse> = []
+    for x in a.uses {
+        for y in b.uses {
+            if x.pid == y.pid { uses.push(GpuUse { pid: x.pid, bytes: if x.bytes < y.bytes { x.bytes } else { y.bytes } }) }
+        }
+    }
+    GpuReading { uses, problem: if a.problem is .Some(p) { .Some(p.clone()) } else { b.problem.clone() } }
+}

@@ -1,0 +1,192 @@
+namespace ballast.daemon
+
+pub const MAX_HEAD: u64 = 16384
+pub const MAX_BODY: u64 = 65536
+
+pub struct Request {
+    method: str
+    path: str
+    query: str
+    token: Option<str>
+    origin: Option<str>
+    host: str
+    length: u64
+    close: bool
+    head: u64
+}
+
+pub enum Parsed {
+    More
+    Bad { status: u16, message: str }
+    Head { request: Request }
+}
+
+priv fn find_end(b: std.bytes.Bytes) -> Option<u64> {
+    let i: u64 = 0
+    while i + 3 < b.len() {
+        if b.byte(i) == '\r' && b.byte(i + 1) == '\n' && b.byte(i + 2) == '\r' && b.byte(i + 3) == '\n' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn refuse(status: u16, message: str) -> Parsed {
+    .Bad { status, message: message.clone() }
+}
+
+pub fn parse_head(b: std.bytes.Bytes) -> Parsed {
+    let .Some(end) = find_end(b) else {
+        return if b.len() > MAX_HEAD { refuse(431, "the request head is too large") } else { .More }
+    }
+    if end > MAX_HEAD { return refuse(431, "the request head is too large") }
+    let text = b.to_str_range(0, end) ?? return refuse(400, "the request head is not text")
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 0 || (c == '\n' && (i == 0 || text.byte(i - 1) != '\r')) || (c == '\r' && (i + 1 >= text.len() || text.byte(i + 1) != '\n')) {
+            return refuse(400, "malformed request head")
+        }
+    }
+    let rows = text.split("\r\n")
+    let first = rows[0].split(" ")
+    if first.len() != 3 { return refuse(400, "malformed request line") }
+    if first[2] != "HTTP/1.1" && first[2] != "HTTP/1.0" { return refuse(505, "only HTTP/1.1 is supported") }
+    if !first[1].starts_with("/") { return refuse(400, "malformed request target") }
+    let target = first[1].clone()
+    let mark = target.find_byte_in(0, target.len(), '?')
+    let query = ""
+    if mark < target.len() { query.push(target[mark + 1..]) }
+    let path = ""
+    path.push(target[..mark])
+    let r = Request {
+        method: first[0].clone()
+        path
+        query
+        token: .None
+        origin: .None
+        host: ""
+        length: 0
+        close: first[2] == "HTTP/1.0"
+        head: end + 4
+    }
+    let sized = false
+    for i in 1..rows.len() {
+        let row = rows[i].clone()
+        let colon = row.find_byte_in(0, row.len(), ':')
+        if colon == 0 || colon == row.len() { return refuse(400, "malformed header") }
+        let name = row[..colon].clone().lower()
+        let value = row[colon + 1..].clone().trim()
+        if name.contains(" ") || name.contains("\t") { return refuse(400, "malformed header") }
+        if name == "content-length" {
+            if sized { return refuse(400, "more than one content-length") }
+            sized = true
+            for k in 0..value.len() {
+                if value.byte(k) < '0' || value.byte(k) > '9' { return refuse(400, "malformed content-length") }
+            }
+            r.length = std.num.parse_u64(value) ?? return refuse(400, "malformed content-length")
+        } else if name == "transfer-encoding" {
+            return refuse(501, "transfer encodings are not supported")
+        } else if name == "authorization" {
+            if r.token is .Some(_) { return refuse(400, "more than one authorization header") }
+            r.token = .Some(if value.len() > 7 && value[..7].clone().lower() == "bearer " { value[7..].clone().trim() } else { "" })
+        } else if name == "origin" {
+            r.origin = .Some(value)
+        } else if name == "host" {
+            r.host = value
+        } else if name == "connection" {
+            if value.lower() == "close" { r.close = true }
+        }
+    }
+    if r.length > MAX_BODY { return refuse(413, "the request body is larger than $MAX_BODY bytes") }
+    .Head(r)
+}
+
+priv fn reason_of(status: u16) -> str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        410 => "Gone",
+        413 => "Content Too Large",
+        422 => "Unprocessable Entity",
+        431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        505 => "HTTP Version Not Supported",
+        _ => "Internal Server Error",
+    }
+}
+
+pub fn write_reply(mut out: std.bytes.Bytes, r: Reply, close: bool, allow: str) {
+    out.push_str("HTTP/1.1 ${r.status} ${reason_of(r.status)}\r\ncontent-type: application/json\r\ncache-control: no-store\r\ncontent-length: ${r.body.len()}\r\n")
+    if r.status == 401 { out.push_str("www-authenticate: Bearer realm=\"ballastd\"\r\n") }
+    if allow.len() > 0 { out.push_str("allow: $allow\r\n") }
+    if r.retry is .Some(s) {
+        let whole = s.to_u64()
+        out.push_str("retry-after: ${if whole.to_f64() < s { whole + 1 } else { whole }}\r\n")
+    }
+    if close { out.push_str("connection: close\r\n") }
+    out.push_str("\r\n")
+    out.push_str(r.body)
+}
+
+pub struct Tokens {
+    read: Vec<[u8; 32]> = []
+    mutate: Vec<[u8; 32]> = []
+}
+
+@derive(Copy, Eq)
+pub enum Scope { Nobody, Read, Mutate }
+
+pub fn parse_tokens(text: str) -> Vec<[u8; 32]> fails { ConfigError } {
+    let out: Vec<[u8; 32]> = []
+    for part in text.split(",") {
+        let token = part.trim()
+        if token.len() < 16 { fail ConfigError { message: "a bearer token needs at least 16 characters, and a list has no empty entries" } }
+        for i in 0..token.len() {
+            if token.byte(i) <= ' ' || token.byte(i) > '~' { fail ConfigError { message: "a bearer token must be printable ASCII" } }
+        }
+        out.push(std.hash.blake3(token))
+    }
+    out
+}
+
+pub fn Tokens.scope_of(t: Tokens, token: str) -> Scope {
+    let given = std.hash.blake3(token)
+    let read = false
+    let mutate = false
+    for known in t.read {
+        let same = std.crypto.ct_eq_fixed(known, given)
+        if same { read = true }
+    }
+    for known in t.mutate {
+        let same = std.crypto.ct_eq_fixed(known, given)
+        if same { mutate = true }
+    }
+    if mutate { .Mutate } else if read { .Read } else { .Nobody }
+}
+
+test "a head with two lengths or a chunked body is refused" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("POST /leases HTTP/1.1\r\ncontent-length: 3\r\ncontent-length: 4\r\n\r\n")
+    assert parse_head(b) is .Bad { status: 400, .. }
+    let c = std.bytes.Bytes.new()
+    c.push_str("POST /leases HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+    assert parse_head(c) is .Bad { status: 501, .. }
+    let d = std.bytes.Bytes.new()
+    d.push_str("POST /leases HTTP/1.1\r\ncontent-length: 99999999\r\n\r\n")
+    assert parse_head(d) is .Bad { status: 413, .. }
+}
+
+test "tokens are matched whole" {
+    let t = Tokens { read: parse_tokens("read-token-0123456789")?, mutate: parse_tokens("mutate-token-0123456789,other-token-0123456789")? }
+    assert t.scope_of("read-token-0123456789") == Scope.Read
+    assert t.scope_of("other-token-0123456789") == Scope.Mutate
+    assert t.scope_of("mutate-token-012345678") == Scope.Nobody
+    assert t.scope_of("") == Scope.Nobody
+}

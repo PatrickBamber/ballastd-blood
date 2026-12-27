@@ -1,0 +1,8 @@
+ballastd-blood
+Copyright 2026 Patrick Bamber
+
+This product is an independent implementation, in the Blood language, of the
+behaviour of ballastd (Copyright 2026 Patrick Bamber, Apache-2.0).
+
+It is built with the Blood toolchain and its `toml` and `verify` packages
+(MIT License). See https://github.com/anomalyco/blood for their licence text.

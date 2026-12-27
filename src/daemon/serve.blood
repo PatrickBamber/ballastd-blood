@@ -1,0 +1,119 @@
+namespace ballast.daemon
+
+pub struct ServeOptions {
+    config: str = ""
+    port: Option<u16> = .None
+    fake: bool = false
+}
+
+priv fn directory_of(path: str) -> str {
+    let cut: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { cut = .Some(i) }
+    }
+    if cut is .Some(i) { if i == 0 { "/" } else { path[..i].clone() } } else { "." }
+}
+
+priv fn token_list(name: str) -> Vec<[u8; 32]> needs { std.sys.Env } fails { ConfigError } {
+    let .Some(text) = std.sys.Env.var(name) else { return [] }
+    try {
+        parse_tokens(text)?
+    } catch {
+        ConfigError { message } => fail ConfigError { message: "$name: $message" },
+    }
+}
+
+priv fn load(options: ServeOptions) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let text = ballast.host.slurp(options.config) ?? fail ConfigError { message: "cannot read ${options.config}" }
+    let cfg = parse_config(text)?
+    if options.port is .Some(p) { cfg.port = p }
+    if options.fake { cfg.driver = "fake" }
+    if !cfg.state_dir.starts_with("/") { cfg.state_dir = "${directory_of(options.config)}/${cfg.state_dir}" }
+    if cfg.host != "127.0.0.1" && cfg.host != "localhost" {
+        fail ConfigError { message: "api.host must be 127.0.0.1: this daemon has no transport encryption, put a tunnel in front of it" }
+    }
+    cfg
+}
+
+priv fn kernel_name() -> str needs { std.sys.Fs } {
+    let release = (ballast.host.slurp("/proc/sys/kernel/osrelease") ?? "").trim()
+    let arch = (ballast.host.slurp("/proc/sys/kernel/arch") ?? "").trim()
+    "Linux $release ($arch)"
+}
+
+priv fn build(cfg: Config, self_path: str) -> Engine needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { StoreError, ballast.host.ProbeError } {
+    let pools: Vec<ballast.core.Pool> = []
+    for p in cfg.pools { pools.push(ballast.core.Pool { capacity: p.capacity, floor: p.floor, available: 0 }) }
+    let path = "${cfg.state_dir}/journal"
+    let e = Engine {
+        cfg: cfg.clone()
+        core: ballast.core.Core { pools, queue_limit: cfg.queue_limit }
+        journal: Journal { path: path.clone() }
+        boot: ballast.host.read_boot_id()?
+        self_path: self_path.clone()
+        host_os: kernel_name()
+    }
+    if cfg.driver == "process" { e.parent = prepare_scopes(cfg.cgroup_parent)? }
+    e.recover(path)?
+    e
+}
+
+/// The signals are watched before the first sweep: that sweep may load NVML, whose threads keep the signal mask they
+/// start with, and a thread that does not block SIGTERM lets it kill the daemon.
+pub fn serve(options: ServeOptions, self_path: str) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, Reap } {
+    try {
+        let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+        defer close_signals(move signals)
+        let cfg = load(options)?
+        let tokens = Tokens { read: token_list("BALLASTD_READ_TOKEN")?, mutate: token_list("BALLASTD_MUTATE_TOKEN")? }
+        if tokens.mutate.len() == 0 {
+            fail ConfigError { message: "set BALLASTD_MUTATE_TOKEN: this daemon does not serve without a bearer token" }
+        }
+        if !(std.sys.Fs.exists(cfg.state_dir) ?? false) { std.sys.Fs.create_dir_mode(cfg.state_dir, 448)? }
+        let lock = std.sys.Fs.try_lock_path("${cfg.state_dir}/lock")?
+        let .Some(held) = lock else { fail StoreError { detail: "another daemon uses this state directory" } }
+        defer std.sys.Fs.Lock.release(move held)
+        std.sys.Process.ignore_sigpipe()
+        if cfg.display_name is .None { cfg.display_name = .Some(std.sys.Env.hostname() ?? "ballastd") }
+        let engine = build(cfg, self_path)?
+        engine.sweep() ?? ()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(cfg.port), std.sys.ListenOptions {})?
+        let raw = std.os.into_raw(move listener)
+        defer drop_fd(raw)
+        nonblocking(raw)?
+        let poll = std.sys.Poll.open()?
+        std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+        if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+            std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: SIGNALS }, std.sys.Interest.of(.Readable))?
+        }
+        audit("event=daemon.start version=$VERSION driver=${cfg.driver} address=127.0.0.1:${cfg.port} recovered=${engine.recovered.len()}")
+        let server = Server { engine, tokens }
+        run(mut server, raw, signals, mut poll)
+        audit("event=daemon.stop journal_syncs=${server.engine.journal.syncs} generation=${server.engine.core.generation}")
+        server.engine.journal.close()
+        std.sys.Poll.close(mut poll) ?? ()
+        0
+    } catch {
+        ConfigError { message } => { std.sys.Stdio.eprintln("invalid_configuration: $message"); 2 },
+        StoreError { detail } => { std.sys.Stdio.eprintln("state_store_error: $detail"); 2 },
+        ballast.host.ProbeError { detail } => { std.sys.Stdio.eprintln("probe_error: $detail"); 2 },
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("io_error: cannot use $path"); 2 },
+    }
+}
+
+priv fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    while (std.sys.Signals.try_recv(w) ?? .None) is .Some(_) {}
+    std.sys.Signals.close(move w) ?? ()
+}
+
+priv fn nonblocking(raw: i32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.os.from_raw(raw)
+    let failed: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(l, true)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    let _ = std.os.into_raw(move l)
+    if failed is .Some(err) { fail err }
+}

@@ -1,0 +1,18 @@
+namespace ballast.host
+
+pub extern service Kinship {
+    fn compare(number: i64, a: i64, b: i64, kind: i64, x: i64, y: i64) -> i64 = "syscall";
+}
+
+const KCMP_VM: i64 = 1
+
+priv fn spaces(a: u32, b: u32) -> i64 needs { Kinship } {
+    let number: i64 = if std.os.host_cpu() == std.os.CpuArch.Aarch64 { 272 } else { 312 }
+    Kinship.compare(number, a.to_i64(), b.to_i64(), KCMP_VM, 0, 0)
+}
+
+pub fn share_memory(a: u32, b: u32) -> bool needs { Kinship } {
+    if a == b { return true }
+    let order = spaces(a, b)
+    if order < 0 { spaces(a, a) != 0 } else { order == 0 }
+}

@@ -1,0 +1,69 @@
+namespace ballast.client
+
+pub struct Args {
+    words: Vec<str> = []
+    names: Vec<str> = []
+    values: Vec<str> = []
+    flags: Vec<str> = []
+    command: Vec<str> = []
+}
+
+pub fn parse_args(args: Vec<str>, from: u64, valued: Vec<str>, switches: Vec<str>, most: u64) -> Args fails { Trouble } {
+    let out = Args {}
+    let i = from
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--" || (!a.starts_with("-") && out.words.len() == most) {
+            for k in (if a == "--" { i + 1 } else { i })..args.len() { out.command.push(args[k].clone()) }
+            return out
+        }
+        i += 1
+        if !a.starts_with("-") || a == "-" {
+            out.words.push(a)
+            continue
+        }
+        let eq = a.find_byte_in(0, a.len(), '=')
+        let name = a[..eq].clone()
+        if switches.contains(name) && eq == a.len() {
+            out.flags.push(name)
+        } else if valued.contains(name) {
+            if out.names.contains(name) { fail invalid("$name was given twice") }
+            out.names.push(name.clone())
+            if eq < a.len() {
+                out.values.push(a[eq + 1..].clone())
+            } else if i < args.len() {
+                out.values.push(args[i].clone())
+                i += 1
+            } else {
+                fail invalid("option '$name' requires an argument")
+            }
+        } else {
+            fail invalid("no such option: $a")
+        }
+    }
+    out
+}
+
+pub fn Args.get(a: Args, name: str) -> Option<str> {
+    for i in 0..a.names.len() {
+        if a.names[i] == name { return .Some(a.values[i].clone()) }
+    }
+    .None
+}
+
+pub fn Args.has(a: Args, name: str) -> bool {
+    a.flags.contains(name)
+}
+
+pub fn Args.number(a: Args, name: str) -> Option<f64> fails { Trouble } {
+    let .Some(text) = a.get(name) else { return .None }
+    let n = std.num.parse_f64(text) ?? fail invalid("'$text' is not a valid number for $name")
+    if !(n > 0.0 && n < 1000000000000.0) { fail invalid("$name must be positive and finite") }
+    .Some(n)
+}
+
+pub fn Args.name(a: Args, name: str, fallback: str) -> str fails { Trouble } {
+    let v = a.get(name) ?? fallback
+    if !ballast.text.is_identifier(v) { fail invalid("$name must match ^[a-z0-9][a-z0-9._:-]{0,62}$$, got '$v'") }
+    v
+}

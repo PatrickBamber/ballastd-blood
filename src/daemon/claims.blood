@@ -1,0 +1,124 @@
+namespace ballast.daemon
+
+@derive(Eq, Hash)
+pub struct Claim {
+    cgroup: Option<str> = .None
+    pid: u32 = 0
+    ticks: u64 = 0
+    inode: u64 = 0
+    group: Option<str> = .None
+    space: u32 = 0
+}
+
+pub fn Claim.name(c: Claim) -> str {
+    if c.cgroup is .Some(path) { path.clone() } else { "process ${c.pid}" }
+}
+
+priv fn covers(c: Claim, scope: str) -> bool {
+    if c.group is .Some(group) && ballast.host.in_scope(group, scope) { return true }
+    if c.cgroup is .Some(path) { ballast.host.in_scope(scope, path) } else { false }
+}
+
+priv fn clash(a: Claim, b: Claim) -> Option<str> {
+    if a.cgroup is .None && b.cgroup is .None {
+        return if a.space == b.space { .Some("${a.name()} overlaps ${b.name()}, held by another reservation") } else { .None }
+    }
+    let known = if b.cgroup is .Some(path) { covers(a, path) } else if a.cgroup is .Some(path) { covers(b, path) } else { false }
+    if known { return .Some("${a.name()} overlaps ${b.name()}, held by another reservation") }
+    if a.cgroup is .None || b.cgroup is .None {
+        return .Some("a cgroup keeps the memory of a process that has left it, so ${a.name()} cannot be told apart from ${b.name()}, held by another reservation; name a cgroup in both")
+    }
+    .None
+}
+
+pub fn conflict(claim: Claim, scopes: Vec<str>, others: Vec<Claim>) -> Option<str> {
+    for scope in scopes {
+        if covers(claim, scope) { return .Some("${claim.name()} overlaps workload scope $scope") }
+    }
+    for other in others {
+        if clash(claim, other) is .Some(why) { return .Some(why) }
+    }
+    .None
+}
+
+pub fn same_target(a: Claim, b: Claim) -> bool {
+    a.cgroup == b.cgroup && a.pid == b.pid && a.ticks == b.ticks && a.inode == b.inode
+}
+
+pub fn measurable(claims: Vec<Option<Claim>>, scopes: Vec<str>) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for i in 0..claims.len() {
+        if claims[i] is .Some(claim) {
+            let others: Vec<Claim> = []
+            for k in 0..claims.len() {
+                if k != i && claims[k] is .Some(other) { others.push(other.clone()) }
+            }
+            out.push(conflict(claim, scopes, others) is .None)
+        } else {
+            out.push(false)
+        }
+    }
+    out
+}
+
+pub fn believable(used: u64, workloads: u64) -> u64 {
+    if used > workloads { used - workloads } else { 0 }
+}
+
+priv fn group_claim(path: str) -> Claim {
+    Claim { cgroup: .Some(path.clone()), inode: 7, group: .Some(path.clone()) }
+}
+
+priv fn pid_claim(pid: u32, group: Option<str>) -> Claim {
+    Claim { pid, ticks: 5, group: group.clone(), space: pid }
+}
+
+test "a target conflicts with what contains it and with what it contains" {
+    let scopes: Vec<str> = ["/top/workloads/one"]
+    assert conflict(group_claim("/top/workloads/one"), scopes, []) is .Some(_)
+    assert conflict(group_claim("/top/workloads/one/child"), scopes, []) is .Some(_)
+    assert conflict(group_claim("/top"), scopes, []) is .Some(_)
+    assert conflict(group_claim("/top/workloads/on"), scopes, []) is .None
+    assert conflict(group_claim("/top/workloads/one2"), scopes, []) is .None
+    assert conflict(pid_claim(9, .Some("/top/workloads/one/child")), scopes, []) is .Some(_)
+    assert conflict(pid_claim(9, .Some("/top")), scopes, []) is .None
+}
+
+test "two targets conflict in both directions" {
+    let inner = pid_claim(9, .Some("/a/b"))
+    assert conflict(inner, [], [group_claim("/a")]) is .Some(_)
+    assert conflict(group_claim("/a"), [], [inner.clone()]) is .Some(_)
+    assert conflict(group_claim("/a/b/c"), [], [inner.clone()]) is .Some(_)
+    assert conflict(inner, [], [pid_claim(9, .None)]) is .Some(_)
+    assert conflict(inner, [], [pid_claim(8, .Some("/a/b"))]) is .None
+    assert conflict(group_claim("/a/b"), [], [group_claim("/a")]) is .Some(_)
+    assert conflict(group_claim("/a"), [], [group_claim("/a/b")]) is .Some(_)
+}
+
+test "targets that overlap are both left unmeasured" {
+    let claims: Vec<Option<Claim>> = [.Some(group_claim("/a")), .Some(pid_claim(9, .Some("/a/b"))), .Some(group_claim("/c")), .None]
+    assert measurable(claims, []) == [false, false, false, false]
+    let apart: Vec<Option<Claim>> = [.Some(group_claim("/a")), .Some(group_claim("/a/b")), .Some(group_claim("/c")), .None]
+    assert measurable(apart, []) == [false, false, true, false]
+    assert measurable(claims, ["/c/d"]) == [false, false, false, false]
+}
+
+test "two processes with one address space are one target" {
+    let twin = Claim { pid: 12, ticks: 6, group: .Some("/z"), space: 9 }
+    assert conflict(twin, [], [pid_claim(9, .Some("/a"))]) is .Some(_)
+    assert conflict(twin, [], [pid_claim(8, .Some("/z"))]) is .None
+    assert measurable([.Some(twin.clone()), .Some(pid_claim(9, .None)), .Some(pid_claim(8, .None))], []) == [false, false, true]
+}
+
+test "a process outside a group may still have memory in it" {
+    let away = pid_claim(9, .Some("/z"))
+    assert conflict(away, [], [group_claim("/a")]) is .Some(_)
+    assert conflict(group_claim("/a"), [], [away.clone()]) is .Some(_)
+    assert conflict(away, ["/a"], []) is .None
+}
+
+test "memory a workload may have been charged for is not credited to a process" {
+    assert believable(300, 0) == 300
+    assert believable(300, 290) == 10
+    assert believable(300, 400) == 0
+}

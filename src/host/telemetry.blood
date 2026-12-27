@@ -1,0 +1,272 @@
+namespace ballast.host
+
+pub struct ProbeError { detail: str }
+
+pub const CGROUP_ROOT: str = "/sys/fs/cgroup"
+
+@derive(Copy)
+pub struct Memory {
+    total: u64
+    available: u64
+    swap_total: u64
+    swap_free: u64
+    file_cache: u64
+}
+
+@derive(Copy)
+pub struct Pressure {
+    some_avg10: f64
+    full_avg10: f64
+}
+
+@derive(Copy, Eq)
+pub enum ScopeState {
+    Removed
+    Populated
+    Pinned
+    Released
+}
+
+@derive(Copy)
+pub struct ScopeMemory {
+    working_set: u64
+    populated: bool
+    removed: bool
+}
+
+pub fn slurp(path: str) -> str needs { std.sys.Fs } fails { ProbeError } {
+    let bytes = std.bytes.Bytes.with_capacity(4096)
+    try {
+        std.sys.Fs.read_into(path, mut bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail ProbeError { detail: "cannot read $path" },
+    }
+    bytes.into_str() ?? fail ProbeError { detail: "$path is not text" }
+}
+
+pub fn slurp_or_gone(path: str) -> Option<str> needs { std.sys.Fs } fails { ProbeError } {
+    let bytes = std.bytes.Bytes.with_capacity(4096)
+    let gone = try {
+        std.sys.Fs.read_into(path, mut bytes)?
+        false
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let raw = if kind is .Other(code) { code } else { 0 }
+            if kind is .NotFound || raw == 19 || raw == 3 { true } else { fail ProbeError { detail: "cannot read $path" } }
+        },
+    }
+    if gone { return .None }
+    .Some(bytes.into_str_lossy())
+}
+
+pub fn put(path: str, text: str) needs { std.sys.Fs } fails { ProbeError } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+    } catch {
+        std.sys.IoError { .. } => fail ProbeError { detail: "cannot write $path" },
+    }
+}
+
+pub fn count(text: str) -> u64 fails { ProbeError } {
+    std.num.parse_u64(text.trim()) ?? fail ProbeError { detail: "not a count" }
+}
+
+priv fn field(text: str, name: str) -> Option<u64> {
+    let from: u64 = 0
+    while from < text.len() {
+        let end = text.find_byte_in(from, text.len(), '\n')
+        let line: view str = text[from..end]
+        if line.len() > name.len() && line.starts_with(name) {
+            let at = name.len()
+            if line.byte(at) == ':' { at += 1 }
+            while at < line.len() && (line.byte(at) == ' ' || line.byte(at) == '\t') { at += 1 }
+            let value: u64 = 0
+            let digits: u64 = 0
+            while at < line.len() && line.byte(at) >= '0' && line.byte(at) <= '9' {
+                value = value * 10 + (line.byte(at) - '0').to_u64()
+                digits += 1
+                at += 1
+            }
+            if digits > 0 { return .Some(value) }
+        }
+        from = end + 1
+    }
+    .None
+}
+
+priv fn kib(text: str, name: str) -> u64 fails { ProbeError } {
+    let .Some(n) = field(text, name) else { fail ProbeError { detail: "/proc/meminfo has no $name" } }
+    n * 1024
+}
+
+pub fn read_memory() -> Memory needs { std.sys.Fs } fails { ProbeError } {
+    let text = slurp("/proc/meminfo")?
+    Memory {
+        total: kib(text, "MemTotal")?
+        available: kib(text, "MemAvailable")?
+        swap_total: kib(text, "SwapTotal")?
+        swap_free: kib(text, "SwapFree")?
+        file_cache: kib(text, "Inactive(file)")?
+    }
+}
+
+priv fn avg10(text: str, kind: str) -> f64 fails { ProbeError } {
+    for line in text.lines() {
+        if line.starts_with(kind) {
+            for part in line.split(" ") {
+                if part.starts_with("avg10=") {
+                    let tail = part[6..]
+                    return std.num.parse_f64(tail) ?? fail ProbeError { detail: "bad PSI figure" }
+                }
+            }
+        }
+    }
+    fail ProbeError { detail: "/proc/pressure/memory has no $kind line" }
+}
+
+pub fn read_pressure() -> Pressure needs { std.sys.Fs } fails { ProbeError } {
+    let text = slurp("/proc/pressure/memory")?
+    Pressure { some_avg10: avg10(text, "some")?, full_avg10: avg10(text, "full")? }
+}
+
+pub fn read_boot_id() -> str needs { std.sys.Fs } fails { ProbeError } {
+    slurp("/proc/sys/kernel/random/boot_id")?.trim()
+}
+
+pub fn cgroup_of(pid: u32) -> Option<str> needs { std.sys.Fs } fails { ProbeError } {
+    let .Some(text) = slurp_or_gone("/proc/$pid/cgroup")? else { return .None }
+    for line in text.lines() {
+        if line.starts_with("0::") { return .Some(line[3..].clone()) }
+    }
+    fail ProbeError { detail: "no cgroup v2 entry for process $pid" }
+}
+
+pub fn own_cgroup() -> str needs { std.sys.Fs } fails { ProbeError } {
+    let text = slurp("/proc/self/cgroup")?
+    for line in text.lines() {
+        if line.starts_with("0::") { return line[3..].clone() }
+    }
+    fail ProbeError { detail: "no cgroup v2 hierarchy" }
+}
+
+pub fn start_ticks(pid: u32) -> Option<u64> needs { std.sys.Fs } fails { ProbeError } {
+    let .Some(text) = slurp_or_gone("/proc/$pid/stat")? else { return .None }
+    ticks_in(text)?
+}
+
+priv fn ticks_in(text: str) -> Option<u64> fails { ProbeError } {
+    let after: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == ')' { after = i + 2 }
+    }
+    if after >= text.len() { return .None }
+    let parts = text[after..].clone().split(" ")
+    if parts.len() < 20 { return .None }
+    if parts[0] == "Z" || parts[0] == "X" { return .None }
+    .Some(count(parts[19])?)
+}
+
+pub fn process_memory(pid: u32, ticks: u64) -> Option<u64> needs { std.sys.Fs } fails { ProbeError } {
+    let text = slurp_or_gone("/proc/$pid/smaps_rollup") ?? return .None
+    if start_ticks(pid)? != .Some(ticks) { return .None }
+    let .Some(rows) = text else { return .None }
+    if field(rows, "Pss_Anon") is .Some(kib) { .Some(kib * 1024) } else { .None }
+}
+
+pub fn leader_of(pid: u32) -> Option<u32> needs { std.sys.Fs } fails { ProbeError } {
+    let .Some(text) = slurp_or_gone("/proc/$pid/status")? else { return .None }
+    let leader = field(text, "Tgid") ?? fail ProbeError { detail: "process $pid has no thread group" }
+    .Some(leader.to_u32())
+}
+
+pub fn scope_anon(scope: str) -> u64 needs { std.sys.Fs } fails { ProbeError } {
+    let .Some(stat) = slurp_or_gone("$CGROUP_ROOT$scope/memory.stat")? else { return 0 }
+    field(stat, "anon") ?? fail ProbeError { detail: "$scope has no anon counter" }
+}
+
+pub fn scope_inode(scope: str) -> u64 needs { std.sys.Fs } fails { ProbeError } {
+    let seen = std.sys.Fs.stat("$CGROUP_ROOT$scope") ?? fail ProbeError { detail: "cannot read $scope" }
+    seen.inode
+}
+
+pub fn is_scope_path(path: str) -> bool {
+    if path.len() < 2 || path.byte(0) != '/' || path.byte(path.len() - 1) == '/' { return false }
+    for part in path[1..].clone().split("/") {
+        if part.len() == 0 || part == "." || part == ".." { return false }
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            if !plain && c != '@' && c != ':' && c != '_' && c != '.' && c != '+' && c != '-' { return false }
+        }
+    }
+    true
+}
+
+pub fn in_scope(group: str, scope: str) -> bool {
+    group == scope || (group.len() > scope.len() && group.starts_with(scope) && group.byte(scope.len()) == '/')
+}
+
+pub fn read_scope(scope: str) -> ScopeMemory needs { std.sys.Fs } fails { ProbeError } {
+    let base = "$CGROUP_ROOT$scope"
+    let gone = ScopeMemory { working_set: 0, populated: false, removed: true }
+    let .Some(events) = slurp_or_gone("$base/cgroup.events")? else { return gone }
+    let populated = (field(events, "populated") ?? fail ProbeError { detail: "$scope has no populated flag" }) != 0
+    let .Some(current) = slurp_or_gone("$base/memory.current")? else { return gone }
+    let .Some(stat) = slurp_or_gone("$base/memory.stat")? else { return gone }
+    let inactive = field(stat, "inactive_file") ?? fail ProbeError { detail: "$scope has no inactive_file" }
+    let active = field(stat, "active_file") ?? fail ProbeError { detail: "$scope has no active_file" }
+    let used = count(current)?
+    let cache = inactive + active
+    ScopeMemory { working_set: if used > cache { used - cache } else { 0 }, populated, removed: false }
+}
+
+pub fn read_limit(scope: str) -> Option<u64> needs { std.sys.Fs } fails { ProbeError } {
+    let .Some(text) = slurp_or_gone("$CGROUP_ROOT$scope/memory.max")? else { return .None }
+    if text.trim() == "max" { .None } else { .Some(count(text)?) }
+}
+
+pub fn scope_state(scope: str) -> ScopeState needs { std.sys.Fs } fails { ProbeError } {
+    let base = "$CGROUP_ROOT$scope"
+    let .Some(events) = slurp_or_gone("$base/cgroup.events")? else { return .Removed }
+    let populated = field(events, "populated") ?? fail ProbeError { detail: "$scope has no populated flag" }
+    if populated != 0 { return .Populated }
+    let .Some(stat) = slurp_or_gone("$base/memory.stat")? else { return .Removed }
+    let anon = field(stat, "anon") ?? fail ProbeError { detail: "$scope has no anon counter" }
+    let shmem = field(stat, "shmem") ?? fail ProbeError { detail: "$scope has no shmem counter" }
+    let locked = field(stat, "unevictable") ?? fail ProbeError { detail: "$scope has no unevictable counter" }
+    let swap = if slurp_or_gone("$base/memory.swap.current")? is .Some(text) { count(text)? } else { 0 }
+    if anon + shmem + locked + swap > 0 { .Pinned } else { .Released }
+}
+
+pub fn scope_pids(scope: str) -> Vec<u32> needs { std.sys.Fs } fails { ProbeError } {
+    let out: Vec<u32> = []
+    let .Some(text) = slurp_or_gone("$CGROUP_ROOT$scope/cgroup.procs")? else { return out }
+    for line in text.lines() {
+        if line.len() > 0 { out.push(count(line)?.to_u32()) }
+    }
+    out
+}
+
+test "only a canonical cgroup path is a target" {
+    assert is_scope_path("/user.slice/user@1000.service/a-b_c:d+e")
+    for bad in ["", "/", "a", "/a/", "//a", "/a//b", "/a/../b", "/./a", "/a b", "/a\nb"] { assert !is_scope_path(bad) }
+}
+
+test "a counter is read after spaces or a tab" {
+    assert field("RssAnon:\t  12 kB\nPss_Anon:   34 kB\n", "RssAnon") == .Some(12)
+    assert field("RssAnon:\t  12 kB\nPss_Anon:   34 kB\n", "Pss_Anon") == .Some(34)
+    assert field("populated 1\n", "populated") == .Some(1)
+    assert field("populated x\n", "populated") is .None
+}
+
+test "a name that is not text hides no field" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("7 (a) ")
+    bytes.push_byte(208)
+    bytes.push_str(") S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 0 1 0 4242 0\nTgid:\t7\n")
+    let text = bytes.into_str_lossy()
+    assert (ticks_in(text) ?? .None) == .Some(4242)
+    assert field(text, "Tgid") == .Some(7)
+}
