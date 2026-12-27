@@ -86,6 +86,19 @@ fixed facts, so they run on Linux too. `tests/smoke.py` and `tests/behaviour.py`
 - The choice of victims, cooldowns, HTTP, the journal's bytes and process handling are not in the models. `tests` covers those on the real binary. The TLA rule CoolEvictsNobody is such a test.
 - 15 of the 18 faults of the TLA specification have a mutant of the same name here. `overHold` has none, because the unsigned arithmetic would stop the program. `ignoreCool` and `earlyCool` concern cooldowns, which are not modelled.
 
+## Benchmark on macOS
+
+`bench/macos.py` starts both daemons in turn on one Apple Silicon Mac that was also in ordinary use, 12 rounds after a warm-up. Python is ballastd `v0.6.3` on Python 3.13.
+Each figure is the median, with the quartiles in brackets.
+
+| | Samples each | ballastd-blood 0.2.0 | Python |
+|---|---|---|---|
+| Start to `/ready`, ms | 12 | 30.3 (25.1 to 36.4) | 320.5 (314.7 to 341.4) |
+| Acquire over HTTP, ms | 120 | 10.5 (10.0 to 11.1) | 35.7 (34.9 to 37.7) |
+| Resident memory when idle, MiB | 12 | 3.2 (3.2 to 3.2) | 64.0 (64.0 to 64.1) |
+
+It is one machine and one session, and says nothing about Linux or about a loaded daemon.
+
 ## Conformance
 
 `build/spec walks N` prints every step that a small model allows from every state it reaches with N grants, with the status code, the number of leases and

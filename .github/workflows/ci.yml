@@ -25,6 +25,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - run: bash scripts/hygiene.sh
 
   blood:
@@ -88,7 +89,7 @@ jobs:
 
   linux-daemon:
     name: Real daemon on Linux
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -118,6 +119,7 @@ jobs:
           sudo loginctl enable-linger "$USER"
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
           echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+          systemctl --version
 
       - name: Live checks over HTTP and MCP
         run: python3 tests/smoke.py 18099
@@ -126,7 +128,7 @@ jobs:
         run: python3 tests/conformance.py blood 2 18101
 
       - name: Behaviour
-        run: python3 tests/behaviour.py blood
+        run: systemd-run --user --quiet --wait --pipe --collect --same-dir -E "PATH=$PATH" python3 tests/behaviour.py blood
 
   macos:
     name: Blood check, tests, build, proofs and real daemon on macOS arm64

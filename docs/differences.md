@@ -39,6 +39,9 @@ in `tests` put both daemons and both clients through the same steps.
   the longest `stop_grace_s` of the possible victims plus 2.5 s. With a shorter `admission_timeout_s` it stops them at once.
 - **SIGTERM and SIGINT** stop every workload, each within its `stop_grace_s`, then log `event=daemon.stop` and exit with 0. Reservations are kept. Python leaves
   its workloads to the service manager and adopts those that still run; here that happens only after a crash. Give the unit a `TimeoutStopSec` above the longest `stop_grace_s` plus 5 s.
+- **Restart by systemd 258 and later.** After a crash with `KillMode=process`, while a workload still runs, systemd fails to start the unit again:
+  `Failed to spawn executor: Device or resource busy`. This was seen on Ubuntu 26.04. The likely reason is that systemd starts the new process in the top cgroup of the unit, which the kernel
+  refuses while the memory controller is enabled there. The daemon has no way round it yet, so continuous integration tests the restart on Ubuntu 24.04.
 - **`/ready`** calls the store `journal v1`. **405** names every method of a route in `allow`.
 
 ## One memory, one reservation
