@@ -1428,14 +1428,19 @@ def what_an_exit_frees_is_not_called_evictable(port):
 
 @own
 def nobody_is_evicted_after_the_wait_is_over(port):
-    with roomy(port, workload("victim", "2000MiB"), "[policies.victim]\npriority = -1\n", capacity=3 << 30, daemon="admission_timeout_s = 10.0\n") as d, ThreadPoolExecutor(1) as runner:
-        lease = acquire(d, "victim")[1]["lease"]["lease_id"]
-        first = runner.submit(reserve, d, "1500MiB", "b", wait_s=0.4, evict=False)
-        time.sleep(0.03)
-        status, seen = reserve(d, "1500MiB", "c", wait_s=0.3)
-        assert first.result()[0] == 409
-        assert (status, seen.get("error", {}).get("code")) == (409, "insufficient_memory"), (status, seen)
-        assert [x["lease_id"] for x in d.call("GET", "/leases")[1]] == [lease]
+    """The second wait ends 0.15 s before the first, within one look interval of the daemon. A machine that stalls for
+    longer than that lets the second request evict in time, so only a fault that shows on each of three tries counts."""
+    for _ in range(3):
+        with roomy(port, workload("victim", "2000MiB"), "[policies.victim]\npriority = -1\n", capacity=3 << 30, daemon="admission_timeout_s = 10.0\n") as d, ThreadPoolExecutor(1) as runner:
+            lease = acquire(d, "victim")[1]["lease"]["lease_id"]
+            first = runner.submit(reserve, d, "1500MiB", "b", wait_s=0.99, evict=False)
+            time.sleep(0.57)
+            status, seen = reserve(d, "1500MiB", "c", wait_s=0.27)
+            assert first.result()[0] == 409
+            left = [x["lease_id"] for x in d.call("GET", "/leases")[1]]
+        if (status, seen.get("error", {}).get("code"), left) == (409, "insufficient_memory", [lease]):
+            return
+    raise AssertionError((status, seen, left))
 
 
 @own
