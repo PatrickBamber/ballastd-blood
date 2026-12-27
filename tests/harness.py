@@ -127,6 +127,12 @@ class Daemon:
             return (self.home / "log").read_text()[-2000:]
         return subprocess.run(["journalctl", "--user", "-u", self.unit, "-n", "30", "-o", "cat", "--no-pager"], capture_output=True, text=True).stdout
 
+    def said(self):
+        """The log of this process alone: the journal still has what an earlier unit of the same name wrote."""
+        if self.direct:
+            return (self.home / "log").read_text()
+        return subprocess.run(["journalctl", "--user", f"_PID={self.pid}", "-o", "cat", "--no-pager"], capture_output=True, text=True).stdout
+
     def call(self, method, path, body=None, token=TOKEN, timeout=60.0, fresh=False):
         conn = None if fresh else self.conn
         if conn is None:

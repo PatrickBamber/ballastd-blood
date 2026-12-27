@@ -10,6 +10,7 @@ import tempfile
 import textwrap
 import threading
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -54,6 +55,15 @@ def acquire(d, name, owner="a", **more):
 
 def reserve(d, size, owner="a", **more):
     return d.call("POST", "/reservations", {"size": size, "owner": owner, **more}, fresh=True)
+
+
+def queued(d, owner, tries=600):
+    """Waits until the daemon says that a request of `owner` is in its queue."""
+    for _ in range(tries):
+        if f"event=request.queued owner={owner} " in d.said():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"no request of {owner} was queued: {d.said()}")
 
 
 def pool(d):
@@ -227,10 +237,8 @@ def a_program_that_does_not_exist_is_reported(port):
 
 @both
 def an_attributed_reservation_owes_only_what_is_unused(port):
-    code = "import time; b = bytearray(300 << 20); b[::4096] = b'x' * len(b[::4096]); print('ready', flush=True); time.sleep(600)"
-    with roomy(port) as d, subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE) as job:
+    with roomy(port) as d, eater(300) as job:
         try:
-            job.stdout.readline()
             boot = boot_id()
             status, body = reserve(d, "1GiB", pid=job.pid, boot_id=boot)
             assert status == 201, body
@@ -270,28 +278,32 @@ def scopes_are_enforced_on_every_route(port):
 
 @own
 def the_queue_is_bounded_and_fair(port):
+    """The second request fits at any time but while the first is granted, so it is served early if it is not kept behind
+    the first, and 2 s after it if it is. The order in which the answers arrive then does not depend on the client."""
     with tight(port, api="queue_limit = 2\n") as d:
         held = reserve(d, "4GiB")[1]["reservation"]["reservation_id"]
         order = []
 
         def ask(name, size):
-            status, body = reserve(d, size, name, wait_s=8, ttl_s=0.5)
+            status, body = reserve(d, size, name, wait_s=30, ttl_s=2)
             order.append((name, status))
             return status, body
 
         with ThreadPoolExecutor(4) as pool_:
-            first = pool_.submit(ask, "first", "4GiB")
-            time.sleep(0.2)
+            first = pool_.submit(ask, "first", "5GiB")
+            queued(d, "first")
             second = pool_.submit(ask, "second", "1GiB")
-            time.sleep(0.2)
+            queued(d, "second")
             status, body = reserve(d, "1GiB", "third", wait_s=1)
             assert (status, body["error"]["code"]) == (503, "queue_full"), body
             status, body = reserve(d, "1GiB", "fourth")
             assert status == 409, (status, body)
             assert order == []
             d.call("DELETE", f"/reservations/{held}", {"owner": "a"})
-            assert first.result()[0] == 201 and second.result()[0] == 201
+            (status, one), (other, two) = first.result(), second.result()
+            assert (status, other) == (201, 201), (one, two)
             assert [name for name, _ in order] == ["first", "second"], order
+            assert one["reservation"]["expires_at_ns"] <= two["reservation"]["created_at_ns"], (one, two)
 
 
 @own
@@ -395,8 +407,15 @@ def it_refuses_to_start_unsafely(port):
     finally:
         d.close()
 
+def filled(mib):
+    """Python code that fills memory. macOS compresses the idle pages of a process when memory is short, and they are then no
+    longer resident. So there it locks them, before it fills them: memory that shows as used is then locked already."""
+    lock = "import ctypes; assert ctypes.CDLL(None).mlock((ctypes.c_char * len(b)).from_buffer(b), ctypes.c_size_t(len(b))) == 0; " if MACOS else ""
+    return f"import time; b = bytearray({mib} << 20); {lock}b[::4096] = b'x' * len(b[::4096]); "
+
+
 def eater(mib):
-    code = f"import time; b = bytearray(b'x') * ({mib} << 20); print('ready', flush=True); time.sleep(120)"
+    code = f"{filled(mib)}print('ready', flush=True); time.sleep(120)"
     child = subprocess.Popen([sys.executable, "-I", "-c", code], stdout=subprocess.PIPE)
     child.stdout.readline()
     return child
@@ -949,7 +968,7 @@ def a_process_unrelated_to_a_small_workload_keeps_its_credit(port):
 
 @both
 def a_capacity_below_the_physical_memory(port):
-    argv = json.dumps([SYSTEM_PYTHON, "-I", "-c", "import time; b = bytearray(b'x') * (300 << 20); time.sleep(600)"])
+    argv = json.dumps([SYSTEM_PYTHON, "-I", "-c", filled(300) + "time.sleep(600)"])
     job = eater(100)
     try:
         with Daemon(KIND, port, [workload("fat", "512MiB", argv=argv)], capacity=8 << 30, floor=1 << 30) as d:
@@ -966,7 +985,7 @@ def a_capacity_below_the_physical_memory(port):
             status, body = reserve(d, "1GiB", "c", pid=job.pid)
             assert status == 201, body
             time.sleep(1.2)
-            assert held(d)[body["reservation"]["reservation_id"]]["debt_bytes"] == 1 << 30, held(d)
+            assert held(d)[body["reservation"]["reservation_id"]]["debt_bytes"] == 1 << 30, (d.call("GET", "/status")[1]["workloads"], held(d))
             assert d.call("GET", "/ready", fresh=True)[0] == 200
     finally:
         job.kill()
@@ -1426,21 +1445,45 @@ def what_an_exit_frees_is_not_called_evictable(port):
         assert "evictable 0, already being freed 629145600" in seen["summary"], seen["summary"]
 
 
+def victim_and_two_waits(port):
+    return roomy(port, workload("victim", "2000MiB"), "[policies.victim]\npriority = -1\n", capacity=3 << 30, daemon="admission_timeout_s = 60.0\n")
+
+
+def refused_without_eviction(d, lease, status, seen):
+    assert (status, seen.get("error", {}).get("code")) == (409, "insufficient_memory"), (status, seen)
+    assert [x["lease_id"] for x in d.call("GET", "/leases")[1]] == [lease]
+
+
 @own
 def nobody_is_evicted_after_the_wait_is_over(port):
-    """The second wait ends 0.15 s before the first, within one look interval of the daemon. A machine that stalls for
-    longer than that lets the second request evict in time, so only a fault that shows on each of three tries counts."""
-    for _ in range(3):
-        with roomy(port, workload("victim", "2000MiB"), "[policies.victim]\npriority = -1\n", capacity=3 << 30, daemon="admission_timeout_s = 10.0\n") as d, ThreadPoolExecutor(1) as runner:
-            lease = acquire(d, "victim")[1]["lease"]["lease_id"]
-            first = runner.submit(reserve, d, "1500MiB", "b", wait_s=0.99, evict=False)
-            time.sleep(0.57)
-            status, seen = reserve(d, "1500MiB", "c", wait_s=0.27)
-            assert first.result()[0] == 409
-            left = [x["lease_id"] for x in d.call("GET", "/leases")[1]]
-        if (status, seen.get("error", {}).get("code"), left) == (409, "insufficient_memory", [lease]):
-            return
-    raise AssertionError((status, seen, left))
+    with victim_and_two_waits(port) as d, ThreadPoolExecutor(1) as runner:
+        lease = acquire(d, "victim")[1]["lease"]["lease_id"]
+        first = runner.submit(reserve, d, "1500MiB", "b", wait_s=4, evict=False)
+        queued(d, "b")
+        status, seen = reserve(d, "1500MiB", "c", wait_s=0.5)
+        assert not first.done()
+        refused_without_eviction(d, lease, status, seen)
+        refused_without_eviction(d, lease, *first.result())
+
+
+@own
+def a_late_look_evicts_nobody(port):
+    """The daemon is stopped until both waits are over, so one look finds the first request gone and the second too late."""
+    with victim_and_two_waits(port) as d, ThreadPoolExecutor(2) as runner:
+        lease = acquire(d, "victim")[1]["lease"]["lease_id"]
+        began = time.monotonic()
+        first = runner.submit(reserve, d, "1500MiB", "b", wait_s=4, evict=False)
+        queued(d, "b")
+        second = runner.submit(reserve, d, "1500MiB", "c", wait_s=4)
+        queued(d, "c")
+        os.kill(d.pid, signal.SIGSTOP)
+        try:
+            assert time.monotonic() - began < 4, "the machine was too slow to stop the daemon in time"
+            time.sleep(4.2)
+        finally:
+            os.kill(d.pid, signal.SIGCONT)
+        refused_without_eviction(d, lease, *first.result())
+        refused_without_eviction(d, lease, *second.result())
 
 
 @own
@@ -1461,12 +1504,23 @@ def a_shutdown_logs_an_exit_as_an_exit(port):
 
 @own
 def an_expired_wait_is_not_revived_by_an_exit(port):
-    gone = launches("gone", SLEEP, "0.4").replace("64MiB", "600MiB")
-    with roomy(port, gone, workload("victim", "800MiB"), "[policies.gone]\nevictable = false\n", capacity=3 << 30, floor=256 << 20, daemon="admission_timeout_s = 4.0\n") as d:
+    """The workload ends while the daemon is stopped and the wait is over, so that the daemon finds both at once."""
+    gone = workload("gone", "600MiB")
+    with roomy(port, gone, workload("victim", "800MiB"), "[policies.gone]\nevictable = false\n", capacity=3 << 30, floor=256 << 20, daemon="admission_timeout_s = 60.0\n") as d, ThreadPoolExecutor(1) as runner:
         assert reserve(d, "1400MiB")[0] == 201
         victim = acquire(d, "victim")[1]["lease"]["lease_id"]
-        assert acquire(d, "gone")[0] == 201
-        status, seen = reserve(d, "1200MiB", "b", wait_s=0.32)
+        ends = acquire(d, "gone")[1]["lease"]["pid"]
+        began = time.monotonic()
+        waiting = runner.submit(reserve, d, "1200MiB", "b", wait_s=3)
+        queued(d, "b")
+        os.kill(d.pid, signal.SIGSTOP)
+        try:
+            assert time.monotonic() - began < 3, "the machine was too slow to stop the daemon in time"
+            time.sleep(3.2)
+            os.kill(ends, signal.SIGKILL)
+        finally:
+            os.kill(d.pid, signal.SIGCONT)
+        status, seen = waiting.result()
         assert (status, seen.get("error", {}).get("code")) == (409, "insufficient_memory"), (status, seen)
         assert (victim, "running") in [(x["lease_id"], x["state"]) for x in d.call("GET", "/leases")[1]]
 
@@ -1542,21 +1596,23 @@ def waiting_for_several_exits_leaves_time_for_any_choice(port):
 
 @own
 def nothing_is_granted_after_the_wait_is_over(port):
+    """The daemon is stopped until the memory is free and the wait is over, so that it finds both at once."""
     with roomy(port, capacity=3 << 30) as d, ThreadPoolExecutor(1) as runner:
-        assert reserve(d, "1500MiB", ttl_s=0.6)[0] == 201
-        waiting = runner.submit(reserve, d, "1500MiB", "b", wait_s=0.3)
-        time.sleep(0.1)
-        pid = d.pid
-        if LINUX:
-            pid = int(subprocess.run(["systemctl", "--user", "show", "-p", "MainPID", "--value", d.unit], capture_output=True, text=True, check=True).stdout)
-        os.kill(pid, signal.SIGSTOP)
-        time.sleep(0.7)
-        os.kill(pid, signal.SIGCONT)
+        began = time.monotonic()
+        assert reserve(d, "1500MiB", ttl_s=3)[0] == 201
+        waiting = runner.submit(reserve, d, "1500MiB", "b", wait_s=3)
+        queued(d, "b")
+        os.kill(d.pid, signal.SIGSTOP)
+        try:
+            assert time.monotonic() - began < 3, "the machine was too slow to stop the daemon in time"
+            time.sleep(3.2)
+        finally:
+            os.kill(d.pid, signal.SIGCONT)
         status, seen = waiting.result()
         assert (status, seen.get("error", {}).get("code")) == (409, "insufficient_memory"), (status, seen)
         assert d.call("GET", "/reservations")[1] == []
-        assert reserve(d, "1500MiB", ttl_s=0.1)[0] == 201
-        assert reserve(d, "1500MiB", "b", wait_s=0.2)[0] == 201
+        assert reserve(d, "1500MiB", ttl_s=0.5)[0] == 201
+        assert reserve(d, "1500MiB", "b", wait_s=10)[0] == 201
 
 
 @own
@@ -1883,7 +1939,8 @@ def attempt(item):
         test(PORT + number)
         return True, f"ok    {test.__name__}"
     except (AssertionError, OSError, KeyError, SystemExit, subprocess.SubprocessError, http.client.HTTPException) as exc:
-        return False, f"FAIL  {test.__name__}: {type(exc).__name__} {str(exc)[:700]}"
+        lines = [f.lineno for f in traceback.extract_tb(exc.__traceback__) if f.filename == __file__]
+        return False, f"FAIL  {test.__name__}: line {lines[-1]}: {type(exc).__name__} {str(exc)[:1600]}"
 
 
 if __name__ == "__main__":

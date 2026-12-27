@@ -1260,6 +1260,7 @@ pub fn Engine.ask(mut e: Engine, move w: Want) -> Option<Reply> needs { std.sys.
         p => .Some(p.reply()),
     }
     if reply is .None {
+        audit("event=request.queued owner=${want.owner} waiting=${e.core.queue.len()}")
         e.wants.push(move want)
     } else {
         e.core.dequeue(want.ticket)
@@ -1360,6 +1361,8 @@ priv fn exit_note(exit: Option<Exit>) -> str {
 
 /// Collects the wait status of one workload on macOS. Its first process keeps the id of the group from being used again,
 /// so it is reaped only when no other member is left.
+/// `look_at_stops` asks for this again once it has seen the group empty: the last member may end between two looks, and
+/// a workload that is forgotten before its first process is reaped leaves a zombie for as long as the daemon runs.
 priv fn Engine.reap_group(mut e: Engine, at: u64) needs { Reap, ballast.host.DynLib, ballast.host.Darwin } {
     if !e.procs[at].ours || e.procs[at].exit is .Some(_) || e.procs[at].pid == 0 { return }
     let group = ballast.host.look_at_group(e.procs[at].scope, e.procs[at].seen) ?? return
@@ -1399,6 +1402,7 @@ pub fn Engine.look_at_stops(mut e: Engine) -> bool needs { std.sys.Fs, std.sys.C
         }
         let scope = e.procs[i].scope.clone()
         let state = if e.is_fake() { ballast.host.ScopeState.Removed } else { state_of(e, i) ?? ballast.host.ScopeState.Pinned }
+        if grouped && state == ballast.host.ScopeState.Removed { e.reap_group(i) }
         let unread = awaits_status(e, i, now)
         if state == ballast.host.ScopeState.Released && !unread {
             let gone = try {

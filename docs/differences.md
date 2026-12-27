@@ -42,6 +42,7 @@ in `tests` put both daemons and both clients through the same steps.
 - **Restart by systemd 258 and later.** After a crash with `KillMode=process`, while a workload still runs, systemd fails to start the unit again:
   `Failed to spawn executor: Device or resource busy`. This was seen on Ubuntu 26.04. The likely reason is that systemd starts the new process in the top cgroup of the unit, which the kernel
   refuses while the memory controller is enabled there. The daemon has no way round it yet, so continuous integration tests the restart on Ubuntu 24.04.
+- **Audit log.** A request that has to wait in the queue is logged as `event=request.queued` with its owner and the length of the queue.
 - **`/ready`** calls the store `journal v1`. **405** names every method of a route in `allow`.
 
 ## One memory, one reservation
