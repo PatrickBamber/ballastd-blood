@@ -5,7 +5,7 @@ Parallel AI coding agents (Claude Code, Codex and similar) and local models comp
 CPU and GPU share it. The daemon hands out leases and memory reservations for that work, and it admits new work
 only when it fits above a safety floor.
 
-It runs on Linux and, since 0.2.0, on macOS with Apple Silicon. Windows is not supported yet; it is planned for 0.3.0.
+It runs on Linux, on macOS with Apple Silicon and natively on Windows. The binary reports version 0.2.0 on every platform.
 
 This is an experiment. Blood is pre-alpha software (0.0.25 here). Use the Python ballastd for real work.
 
@@ -21,7 +21,7 @@ Measured against Python ballastd v0.6.3 on the same machine. All values are medi
 | RSS idle, 3 s after start | 2.8 MiB | 58.5 MiB | 20.9x |
 | RSS with 20 leases and 20 reservations | 21.0 MiB | 78.9 MiB | 3.8x |
 
-- The benchmark was run on the binary of fix round 2 and not repeated after round 3.
+- The benchmark was run on the binary of fix round 2 and not repeated after round 3. The measured commit was not recorded.
 - The workload is `sleep`. Real model servers take seconds to load, so users would barely notice the faster acquire.
 - Releasing a lease that was held for seconds takes about as long in both, 2.0 s at the median and up to 3.3 s.
   The kernel sets that time.
@@ -34,8 +34,10 @@ The full method, percentiles and limits are in [REPORT.md](REPORT.md).
 | Version | Platform | State |
 |---|---|---|
 | v0.1.0 | Linux | [Released](https://github.com/PatrickBamber/ballastd-blood/releases/tag/v0.1.0) |
-| v0.2.0 | macOS with Apple Silicon | In development, [pull request #1](https://github.com/PatrickBamber/ballastd-blood/pull/1) |
-| v0.3.0 | Windows | Next |
+| v0.2.0 | macOS with Apple Silicon | Merged on main, not tagged or released, [pull request #1](https://github.com/PatrickBamber/ballastd-blood/pull/1) |
+| v0.3.0 | Windows | Merged on main, not tagged or released, [pull request #4](https://github.com/PatrickBamber/ballastd-blood/pull/4) |
+
+Platform support landed without a version bump or a tag, so a binary built from main reports 0.2.0.
 
 ## Live dogfooding
 
@@ -62,6 +64,7 @@ On the second live pass Claude Code reported all six steps passed in both runs:
 | Daemon: HTTP API, journal, sweeps, launching and stopping workloads | `src/daemon` |
 | Linux telemetry: meminfo, pressure, cgroup v2, NVML | `src/host/telemetry.blood`, `src/host/nvml.blood` |
 | macOS telemetry: `vm_stat`, `sysctl`, process groups | `src/host/macos.blood`, `src/host/darwin.blood` |
+| Windows telemetry and workloads: memory, processes, Job Objects | `src/host/windows.blood` |
 | Commands `status`, `run`, `reserve`, `link` | `src/client` |
 | MCP server over stdio | `src/mcp` |
 | Models that the Blood model checker explores | `src/spec`, `spec` |
@@ -119,6 +122,22 @@ python3 bench/macos.py /absolute/path/for/results
 ```
 
 `behaviour.py` names each test that it skips because macOS has no cgroups, thread ids or `/dev/shm`, and runs macOS tests in their place.
+
+## Build and check on Windows
+
+This needs x86-64 Windows, Clang 16 or newer with `lld-link`, the MSVC libraries, a Windows SDK and the official
+`blood-0.0.25-windows-x86_64.zip`, SHA-256 `5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914`.
+`LIB` must name the library directories, as it does in the x64 Native Tools prompt. There is no container; the steps run directly.
+
+```powershell
+blood pkg fetch
+blood check
+blood test
+blood build ballast.main -o build/ballastd-blood.exe
+python tests/windows_behaviour.py
+```
+
+The oldest supported versions of Windows and what differs from Linux are in [docs/windows.md](docs/windows.md).
 
 ## Run
 
