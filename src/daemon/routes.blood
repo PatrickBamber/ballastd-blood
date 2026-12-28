@@ -226,7 +226,7 @@ pub fn authorize(e: Engine, tokens: Tokens, r: Request) -> bool fails { Problem 
     true
 }
 
-pub fn route(mut e: Engine, r: Request, body: [u8], conn: u64) -> Routed needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin } fails { Problem } {
+pub fn route(mut e: Engine, r: Request, body: [u8], conn: u64, begun: u64) -> Routed needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin } fails { Problem } {
     let parts = r.path[1..].clone().split("/")
     let allow = allowed_methods(parts)
     if allow.len() == 0 { fail problem(404, "not_found", "Not Found") }
@@ -236,8 +236,8 @@ pub fn route(mut e: Engine, r: Request, body: [u8], conn: u64) -> Routed needs {
     let now = std.sys.Clock.now()
     let first = parts[0].clone()
     let post = r.method == "POST"
-    if post && parts.len() == 1 && (first == "leases" || first == "reservations") && r.session is .Some(id) && e.closed_sessions.contains(id) {
-        fail problem(409, "session_closed", "the session of this request has ended")
+    if post && parts.len() == 1 && (first == "leases" || first == "reservations") && r.session is .Some(id) {
+        e.admit_session(id, begun, now)?
     }
     if parts.len() == 1 {
         if first == "health" { return now_reply(health(r.query)) }

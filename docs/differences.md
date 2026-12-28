@@ -47,6 +47,8 @@ in `tests` put both daemons and both clients through the same steps.
 
 - **MCP disconnect.** When the client of `mcp` goes away, a helper process releases the reservations and leases that this session made and still holds. Calls get 2 s more once input has ended.
   The requests of `mcp` carry a random id in the header `ballastd-session`, and `DELETE /sessions/ID` (mutate scope) ends all that was granted under it, even if the answer never arrived.
+  The daemon then refuses requests for memory with that id (`session_closed`) for 2 min longer than the longest wait for memory, however many sessions end meanwhile.
+  To make that enough, a request with an id is refused if its first byte came more than 1 min plus that wait before (`request_too_old`). With 65,536 ended sessions to remember, requests with any id get `too_many_sessions` until there is room; requests without an id are not affected.
 
 ## One memory, one reservation
 
