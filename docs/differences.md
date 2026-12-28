@@ -45,6 +45,8 @@ in `tests` put both daemons and both clients through the same steps.
 - **Audit log.** A request that has to wait in the queue is logged as `event=request.queued` with its owner and the length of the queue.
 - **`/ready`** calls the store `journal v1`. **405** names every method of a route in `allow`.
 
+- **MCP disconnect.** When the client of `mcp` goes away, a helper process releases the reservations and leases that this session made and still holds. A wait for memory gets 2 s more once input has ended.
+
 ## One memory, one reservation
 
 A reservation that names a cgroup or a process owes only what that target does not use yet. If two reservations, or a reservation and a workload, count the same
@@ -91,7 +93,7 @@ macOS has no cgroups, no PSI and no systemd. This is what takes their place on A
 | | Linux | macOS |
 |---|---|---|
 | Available memory | `MemAvailable` | The lowest of three: free, speculative and the larger of inactive and purgeable pages; free, purgeable and file-backed pages; `kern.memorystatus_level` percent of `hw.memsize`. The same as in Python |
-| Pressure that stops admissions | PSI `some` 50, `full` 20 | The level of the kernel is not normal, 60 % of the compressor segments, swap of half the memory, 8 swap files, 100 MiB/s written to swap, or less than 8 GiB free for swap: the defaults of Python. `psi_guard = false` turns it off. The PSI fields of `/status` are null, `level` and `available_percent` are set |
+| Pressure that stops admissions | PSI `some` 50, `full` 20 | The level of the kernel is warning or critical, 90 % of the compressor segments, 100 MiB/s written to swap, or less than 8 GiB free for swap. The limits of `[advanced]` below change this. `psi_guard = false` turns it off. The PSI fields of `/status` are null, `level` and `available_percent` are set |
 | Boot | `boot_id` | `kern.bootsessionuuid` |
 | A workload is | A cgroup | A session and process group, named by the pid and the start time of its first process |
 | Memory of a workload | `memory.current` less file cache | What its largest process holds: the lower of resident memory and physical footprint. Python takes the resident memory |
@@ -101,6 +103,21 @@ macOS has no cgroups, no PSI and no systemd. This is what takes their place on A
 | GPU memory | NVML | Not measured by itself. What a process does not show as resident stays charged |
 
 A figure that is missing, repeated or malformed is an error. The sweep then fails, or the admission is refused; it is never read as 0.
+
+**Limits of the guard.** The table `[advanced]` of the configuration takes the key names of Python. `serve --advanced KEY=VALUE`, which can be repeated, overrides the file.
+A number of 0 turns its check off. The defaults differ from those of Python, which also refuses at 60 % of the segments, at swap of half the memory and at 8 swap files.
+Swap that was written long ago stays in use, so a healthy 16 GiB Mac at the normal level can be beyond all three and would admit nothing. The segments keep a higher limit as a backstop,
+because macOS can stop when they run out while the level is still normal.
+
+| Key | Value | Default |
+|---|---|---|
+| `macos_refuse_at_warning` | `true` or `false` | `true` |
+| `macos_refuse_at_critical` | `true` or `false` | `true` |
+| `macos_segments_percent` | 0 to 100, of the compressor segment limit | 90 |
+| `macos_swap_used_percent` | 0 to 1000, of the physical memory | 0 |
+| `macos_swapfiles` | 0 to 100, a whole number | 0 |
+| `macos_swapout_bytes_per_s` | Bytes written to swap each second | `100MiB` |
+| `macos_vm_free_bytes` | Bytes of disk free for swap | `8GiB` |
 
 **Which group is it?** A group id can be used again once the group is empty. The daemon therefore keeps the first process of a workload unreaped until no other member is left, so `ps` may show it
 as a zombie for that time. After a restart it is no longer the parent. Then the group counts as the workload's while its first process is there with the recorded start time, or

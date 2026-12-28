@@ -4,7 +4,10 @@ const MAX_LINE: u64 = 1048576
 const INPUT_LOOK: u64 = 20000000
 const MAX_PENDING: u64 = 64
 
-struct Pending { token: u64, exchange: ballast.client.Exchange, id: str, tool: str, batch: u64 }
+const INPUT_GONE_GRACE: u64 = 2000000000
+const RACE_LOOK: u64 = 1000000000
+
+struct Pending { token: u64, exchange: ballast.client.Exchange, id: str, tool: str, batch: u64, frees: str = "", cut_at: u64 = 0, cut: bool = false }
 
 struct Batch { key: u64, left: u64, out: Vec<str>, list: bool }
 
@@ -13,6 +16,7 @@ struct Session {
     pending: Vec<Pending> = []
     batches: Vec<Batch> = []
     next: u64 = 2
+    helpers: Vec<std.sys.IoChild> = []
 }
 
 priv fn error_text(id: str, code: i64, message: str, data: Option<str>) -> str {
@@ -140,7 +144,7 @@ priv fn initialize(params: std.json.Value) -> str {
     "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"ballastd\",\"title\":\"ballastd\",\"version\":\"${ballast.daemon.VERSION}\"},\"instructions\":\"ballastd coordinates memory-heavy local AI workloads. Call plan_workload before acquire_lease, and always release_lease when finished. For work ballastd does not launch, reserve_memory and always release_reservation.\"}"
 }
 
-priv fn tool_call(mut s: Session, id: str, params: std.json.Value, batch: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+priv fn tool_call(mut s: Session, id: str, params: std.json.Value, batch: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
     let extra: Vec<str> = []
     only(params, ["name", "arguments", "_meta"], mut extra)
     let arguments = ballast.client.member(params, "arguments")
@@ -156,9 +160,14 @@ priv fn tool_call(mut s: Session, id: str, params: std.json.Value, batch: u64) -
     }
     let .Some(c) = planned else { return .Some(error_text(id, -32602, "Unknown tool: $name", .Some("{\"tool\":${ballast.client.quote(name)}}"))) }
     if s.pending.len() >= MAX_PENDING { return .Some(failure_text(id, "too_many_calls", "too many tool calls are waiting for an answer", "")) }
+    if holds(name) && s.helpers.len() == 0 {
+        if start_helper(s.endpoint) is .Some(child) { s.helpers.push(move child) }
+        if s.helpers.len() == 0 { return .Some(failure_text(id, "session_unavailable", "cannot start the helper that releases what this session holds", "")) }
+    }
     try {
         let x = ballast.client.start(s.endpoint, c.method, c.path, c.body, s.endpoint.timeout + c.extra)?
-        s.pending.push(Pending { token: s.next, exchange: x, id: id.clone(), tool: name, batch })
+        let frees = if c.method == "DELETE" { c.path.clone() } else { "" }
+        s.pending.push(Pending { token: s.next, exchange: x, id: id.clone(), tool: name, batch, frees })
         s.next += 1
         .None
     } catch {
@@ -173,7 +182,7 @@ priv fn is_client_answer(m: std.json.Value) -> bool {
     odd.len() == 0 && keys.contains("id") && keys.contains("result") != keys.contains("error") && ballast.client.member(m, "jsonrpc").as_str() == .Some("2.0")
 }
 
-priv fn handle(mut s: Session, m: std.json.Value, batch: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+priv fn handle(mut s: Session, m: std.json.Value, batch: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
     if !m.is_object() { return .Some(error_text("null", -32600, "Invalid Request", .None)) }
     if is_client_answer(m) { return .None }
     let asks = m.get_view("id") is .Some(_)
@@ -215,7 +224,7 @@ priv fn settle(mut s: Session, key: u64, reply: Option<str>) needs { std.sys.Std
     }
 }
 
-priv fn take_line(mut s: Session, line: [u8], mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+priv fn take_line(mut s: Session, line: [u8], mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process } {
     let blank = true
     for b in line {
         if b > ' ' { blank = false }
@@ -257,9 +266,11 @@ priv fn move_on(mut s: Session, mut poll: std.sys.Poller) needs { std.sys.Net, s
     while i < s.pending.len() {
         let id = s.pending[i].id.clone()
         let tool = s.pending[i].tool.clone()
+        let dropped = false
         let reply: Option<str> = try {
             if s.pending[i].exchange.advance()? is .Some(a) {
                 if a.status < 200 || a.status > 299 { fail ballast.client.refusal(a) }
+                note(mut s, tool, s.pending[i].frees.clone(), a.value)
                 if tool == "list_reservations" {
                     .Some(tool_text(id, std.json.Value.parse("{\"reservations\":${a.value.encode()}}") ?? std.json.Value.Null, false))
                 } else if a.value.is_object() {
@@ -271,7 +282,10 @@ priv fn move_on(mut s: Session, mut poll: std.sys.Poller) needs { std.sys.Net, s
                 .None
             }
         } catch {
-            t => .Some(trouble_text(id, tool, t)),
+            t => {
+                if s.pending[i].cut && t.code == "daemon_unreachable" { dropped = true }
+                .Some(trouble_text(id, tool, t))
+            },
         }
         if reply is .None {
             if !s.pending[i].exchange.writes() {
@@ -285,7 +299,24 @@ priv fn move_on(mut s: Session, mut poll: std.sys.Poller) needs { std.sys.Net, s
         std.sys.Poll.deregister(mut poll, s.pending[i].exchange.fd) ?? ()
         s.pending[i].exchange.close()
         s.pending.retain({ p => p.token != token })
-        settle(mut s, batch, reply)
+        settle(mut s, batch, if dropped { .None } else { reply })
+    }
+}
+
+/// Once input has ended, a request for memory that still waits is withdrawn, so that it does not keep the rest of the session held.
+priv fn hurry(mut s: Session) needs { std.sys.Net, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    for i in 0..s.pending.len() {
+        if !holds(s.pending[i].tool) || s.pending[i].cut { continue }
+        if s.pending[i].cut_at == 0 {
+            s.pending[i].cut_at = now + INPUT_GONE_GRACE
+        } else if now >= s.pending[i].cut_at {
+            s.pending[i].cut = true
+            if s.pending[i].exchange.deadline > now + RACE_LOOK { s.pending[i].exchange.deadline = now + RACE_LOOK }
+            let f = std.os.from_raw(s.pending[i].exchange.fd)
+            std.sys.Net.shutdown_write(f) ?? ()
+            let _ = std.os.into_raw(move f)
+        }
     }
 }
 
@@ -293,7 +324,7 @@ pub fn serve(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.P
     let a = ballast.client.parse_args(args, 1, ["--url", "--uds", "--link", "--token", "--timeout", "--transport"], [], 0)?
     if (a.get("--transport") ?? "stdio") != "stdio" { fail ballast.client.unsupported("only the stdio transport is supported") }
     std.sys.Process.ignore_sigpipe()
-    let s = Session { endpoint: ballast.client.connection(a, true)? }
+    let endpoint = ballast.client.connection(a, true)?
     let poll = std.sys.Poll.open() ?? fail ballast.client.invalid("cannot wait for input")
     let watched = try {
         std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
@@ -302,6 +333,7 @@ pub fn serve(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.P
         std.sys.IoError { .. } => false,
     }
     let inbox = std.bytes.Bytes.with_capacity(4096)
+    let s = Session { endpoint }
     let ended = false
     let ready: Vec<std.sys.PollEvent> = []
     while !ended || s.pending.len() > 0 || inbox.len() > 0 {
@@ -313,7 +345,8 @@ pub fn serve(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.P
             let now = std.sys.Clock.now()
             let until: Option<u64> = .None
             for p in s.pending {
-                let left = if p.exchange.deadline > now { p.exchange.deadline - now } else { 0 }
+                let due = if p.cut_at > 0 && !p.cut { p.cut_at } else { p.exchange.deadline }
+                let left = if due > now { due - now } else { 0 }
                 until = .Some(if until is .Some(u) && u < left { u } else { left })
             }
             if looks && (until is .None || (until ?? 0) > INPUT_LOOK) { until = .Some(INPUT_LOOK) }
@@ -343,10 +376,13 @@ pub fn serve(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.P
         }
         if inbox.len() > MAX_LINE {
             ballast.client.print_line(error_text("null", -32700, "Parse error", .Some("{\"detail\":\"the message is too long\"}")))
+            end_helper(move s)
             return 1
         }
+        if ended { hurry(mut s) }
         move_on(mut s, mut poll)
     }
+    end_helper(move s)
     std.sys.Poll.close(mut poll) ?? ()
     0
 }

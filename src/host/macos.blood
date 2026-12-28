@@ -35,6 +35,18 @@ pub struct Strain {
     failed: bool = false
 }
 
+/// The limits of the guard of macOS. A number of 0 turns its check off.
+@derive(Copy)
+pub struct StrainLimits {
+    refuse_at_warning: bool = true
+    refuse_at_critical: bool = true
+    segments_percent: f64 = 90.0
+    swap_used_percent: f64 = 0.0
+    swapfiles: u64 = 0
+    swapout_rate: u64 = 104857600
+    vm_free: u64 = 8589934592
+}
+
 priv fn bad(what: str) -> ProbeError {
     ProbeError { detail: "$what is missing or malformed" }
 }
@@ -180,19 +192,26 @@ pub fn level_name(level: u64) -> str {
     if level == 1 { "normal" } else if level == 2 { "warning" } else { "critical" }
 }
 
-/// The limits are the defaults of the Python ballastd. The level alone is not enough: a Mac can stop when the segments of
-/// its compressor run out or when it cannot swap, while the level is still normal.
-pub fn strain_of(c: MacCounters, swapped_out: u64) -> Strain {
+/// The level alone is not enough: a Mac can stop when the segments of its compressor run out or when it cannot swap,
+/// while the level is still normal. Swap that was written long ago stays in use, so its amount is not limited by default.
+/// `rate` is the bytes written to swap each second and `room` the bytes of disk that are free for swap.
+pub fn strain_of(c: MacCounters, swapped_out: u64, rate: u64, room: u64, limits: StrainLimits) -> Strain {
     let level = level_name(c.level)
     let reason: Option<str> = .None
-    if c.level != 1 {
-        reason = .Some("macOS reports memory pressure ($level)")
-    } else if c.segments is .Some(used) && c.segment_limit is .Some(limit) && used * 100 >= limit * 60 {
-        reason = .Some("the memory compressor uses $used of $limit segments")
-    } else if c.swap_used >= c.total / 2 {
-        reason = .Some("swap in use is at least half of the memory")
-    } else if c.swap_files is .Some(files) && files >= 8 {
-        reason = .Some("$files swap files are in use")
+    if c.level == 2 && limits.refuse_at_warning {
+        reason = .Some("macOS reports memory pressure ($level), level 2 (macos_refuse_at_warning)")
+    } else if c.level == 4 && limits.refuse_at_critical {
+        reason = .Some("macOS reports memory pressure ($level), level 4 (macos_refuse_at_critical)")
+    } else if limits.segments_percent > 0.0 && c.segments is .Some(used) && c.segment_limit is .Some(limit) && used.to_f64() * 100.0 >= limit.to_f64() * limits.segments_percent {
+        reason = .Some("the memory compressor uses $used of $limit segments, at or above ${limits.segments_percent} % (macos_segments_percent)")
+    } else if limits.swap_used_percent > 0.0 && c.swap_used.to_f64() * 100.0 >= c.total.to_f64() * limits.swap_used_percent {
+        reason = .Some("${c.swap_used} bytes of swap are in use, at or above ${limits.swap_used_percent} % of the memory (macos_swap_used_percent)")
+    } else if limits.swapfiles > 0 && c.swap_files is .Some(files) && files >= limits.swapfiles {
+        reason = .Some("$files swap files are in use, at or above ${limits.swapfiles} (macos_swapfiles)")
+    } else if limits.swapout_rate > 0 && rate >= limits.swapout_rate {
+        reason = .Some("macOS writes $rate bytes/s to swap, at or above ${limits.swapout_rate} (macos_swapout_bytes_per_s)")
+    } else if limits.vm_free > 0 && room < limits.vm_free {
+        reason = .Some("$room bytes of disk are free for swap, below ${limits.vm_free} (macos_vm_free_bytes)")
     }
     Strain { level, percent: .Some(c.percent), swapped_out, reason }
 }
@@ -229,9 +248,11 @@ pub fn read_mac_memory() -> Memory needs { std.sys.Process } fails { ProbeError 
     mac_memory(vm, read_mac_counters()?)?
 }
 
-pub fn read_strain() -> Strain needs { std.sys.Process } fails { ProbeError } {
+/// The counters and the bytes that have been written to swap since the start.
+pub fn read_strain() -> (MacCounters, u64) needs { std.sys.Process } fails { ProbeError } {
     let c = read_mac_counters()?
-    strain_of(c, read_vm_stat()?.swapped_out * c.page_size)
+    let written = read_vm_stat()?.swapped_out * c.page_size
+    (c, written)
 }
 
 pub fn parse_boot_session(text: str) -> str fails { ProbeError } {
@@ -355,21 +376,70 @@ test "a sysctl figure that is missing, repeated or malformed is an error" {
 test "a macOS without the compressor keys is still measured" {
     let c = parse_mac_counters(SYSCTL_TEXT.replace("vm.compressor", "other"))?
     assert c.segments is .None && c.segment_limit is .None && c.swap_files is .None
-    assert strain_of(c, 0).reason is .None
+    assert calmly(c, StrainLimits {}) is .None
+}
+
+priv const RESTING_TEXT: str = r#"hw.memsize: 17179869184
+vm.pagesize: 16384
+kern.memorystatus_vm_pressure_level: 1
+kern.memorystatus_level: 56
+vm.swapusage: total = 30720.00M  used = 29591.00M  free = 1129.00M  (encrypted)
+vm.compressor.segment.total: 553549
+vm.compressor.segment.limit: 838860
+vm.compressor.swapper.swapfile_cnt: 30
+"#
+
+priv const PLENTY: u64 = 107374182400
+
+priv fn calmly(c: MacCounters, limits: StrainLimits) -> Option<str> {
+    strain_of(c, 0, 0, PLENTY, limits).reason.clone()
+}
+
+priv fn says(reason: Option<str>, key: str) -> bool {
+    if reason is .Some(why) { why.contains(key) } else { false }
+}
+
+test "a healthy Mac that has swapped much is admitted to" {
+    let c = parse_mac_counters(RESTING_TEXT)?
+    let calm = strain_of(c, 7, 0, PLENTY, StrainLimits {})
+    assert calm.reason is .None && calm.level == "normal" && calm.percent == .Some(56) && calm.swapped_out == 7
+    assert calmly(parse_mac_counters(RESTING_TEXT.replace("553549", "536870"))?, StrainLimits {}) is .None
 }
 
 test "macOS refuses work under memory pressure" {
-    let calm = strain_of(parse_mac_counters(SYSCTL_TEXT)?, 7)
-    assert calm.reason is .None && calm.level == "normal" && calm.percent == .Some(50) && calm.swapped_out == 7
-    let warned = strain_of(parse_mac_counters(SYSCTL_TEXT.replace("pressure_level: 1", "pressure_level: 2"))?, 0)
-    assert warned.level == "warning" && warned.reason is .Some(_)
-    let critical = strain_of(parse_mac_counters(SYSCTL_TEXT.replace("pressure_level: 1", "pressure_level: 4"))?, 0)
-    assert critical.level == "critical" && critical.reason is .Some(_)
-    for pair in [("segment.total: 1000", "segment.total: 60000"), ("used = 724.25M", "used = 8192.00M"), ("swapfile_cnt: 2", "swapfile_cnt: 8")] {
-        let text = SYSCTL_TEXT.replace("total = 2048.00M", "total = 9216.00M")
-        assert strain_of(parse_mac_counters(text)?, 0).reason is .None
-        assert strain_of(parse_mac_counters(text.replace(pair.0, pair.1))?, 0).reason is .Some(_)
+    for text in [RESTING_TEXT, SYSCTL_TEXT] {
+        for (level, name, key) in [("2", "warning", "macos_refuse_at_warning"), ("4", "critical", "macos_refuse_at_critical")] {
+            let c = parse_mac_counters(text.replace("pressure_level: 1", "pressure_level: $level"))?
+            let seen = strain_of(c, 0, 0, PLENTY, StrainLimits {})
+            assert seen.level == name && says(seen.reason.clone(), key)
+        }
     }
+    let c = parse_mac_counters(RESTING_TEXT)?
+    assert strain_of(c, 0, 104857599, PLENTY, StrainLimits {}).reason is .None
+    assert says(strain_of(c, 0, 104857600, PLENTY, StrainLimits {}).reason.clone(), "macos_swapout_bytes_per_s")
+    assert strain_of(c, 0, 0, 8589934592, StrainLimits {}).reason is .None
+    assert says(strain_of(c, 0, 0, 8589934591, StrainLimits {}).reason.clone(), "macos_vm_free_bytes")
+    assert calmly(parse_mac_counters(RESTING_TEXT.replace("553549", "754973"))?, StrainLimits {}) is .None
+    assert says(calmly(parse_mac_counters(RESTING_TEXT.replace("553549", "754974"))?, StrainLimits {}), "macos_segments_percent")
+}
+
+test "each limit of the guard of macOS can be set, and 0 turns it off" {
+    let c = parse_mac_counters(RESTING_TEXT)?
+    assert says(calmly(c, StrainLimits { segments_percent: 60.0 }), "macos_segments_percent")
+    assert says(calmly(c, StrainLimits { swap_used_percent: 50.0 }), "macos_swap_used_percent")
+    assert calmly(c, StrainLimits { swap_used_percent: 200.0 }) is .None
+    assert says(calmly(c, StrainLimits { swapfiles: 30 }), "macos_swapfiles")
+    assert calmly(c, StrainLimits { swapfiles: 31 }) is .None
+    assert says(strain_of(c, 0, 1, PLENTY, StrainLimits { swapout_rate: 1 }).reason.clone(), "macos_swapout_bytes_per_s")
+    assert says(calmly(c, StrainLimits { vm_free: PLENTY + 1 }), "macos_vm_free_bytes")
+    let off = StrainLimits { segments_percent: 0.0, swapout_rate: 0, vm_free: 0 }
+    let full = parse_mac_counters(RESTING_TEXT.replace("553549", "838860"))?
+    assert strain_of(full, 0, PLENTY, 0, off).reason is .None
+    let warned = parse_mac_counters(RESTING_TEXT.replace("pressure_level: 1", "pressure_level: 2"))?
+    let critical = parse_mac_counters(RESTING_TEXT.replace("pressure_level: 1", "pressure_level: 4"))?
+    assert calmly(warned, StrainLimits { refuse_at_warning: false }) is .None
+    assert calmly(critical, StrainLimits { refuse_at_critical: false }) is .None
+    assert calmly(critical, StrainLimits { refuse_at_warning: false }) is .Some(_)
 }
 
 test "a boot session is a UUID in lower case" {

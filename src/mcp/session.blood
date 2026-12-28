@@ -1,0 +1,191 @@
+namespace ballast.mcp
+
+const HELPER_VERB: str = "mcp-session"
+const CALL_TIMEOUT: f64 = 2.0
+const RELEASE_TIME: u64 = 10000000000
+const HELPER_WAIT: u64 = 3000000000
+
+struct Holding { path: str, owner: str }
+
+priv fn holds(tool: str) -> bool {
+    tool == "reserve_memory" || tool == "acquire_lease"
+}
+
+priv fn is_holding_path(path: str) -> bool {
+    let parts = path.split("/")
+    parts.len() == 3 && parts[0] == "" && (parts[1] == "reservations" || parts[1] == "leases") && ballast.text.is_identifier(parts[2])
+}
+
+priv fn held(tool: str, answer: std.json.Value) -> Option<Holding> {
+    if !holds(tool) { return .None }
+    let lease = tool == "acquire_lease"
+    let made = ballast.client.member(answer, if lease { "lease" } else { "reservation" })
+    let id = ballast.client.member(made, if lease { "lease_id" } else { "reservation_id" }).as_str() ?? ""
+    let owner = ballast.client.member(made, "owner").as_str() ?? ""
+    if !ballast.text.is_identifier(id) || owner.len() == 0 { return .None }
+    .Some(Holding { path: if lease { "/leases/$id" } else { "/reservations/$id" }, owner: owner.clone() })
+}
+
+priv fn gained_line(h: Holding) -> str {
+    "{\"gained\":${ballast.client.quote(h.path)},\"owner\":${ballast.client.quote(h.owner)}}\n"
+}
+
+priv fn dropped_line(path: str) -> str {
+    "{\"dropped\":${ballast.client.quote(path)}}\n"
+}
+
+priv fn track(mut all: Vec<Holding>, line: str) {
+    let m = std.json.Value.parse(line) ?? std.json.Value.Null
+    if !m.is_object() { return }
+    let gone = ballast.client.member(m, "dropped").as_str() ?? ""
+    all.retain({ h => h.path != gone })
+    let path = ballast.client.member(m, "gained").as_str() ?? ""
+    let owner = ballast.client.member(m, "owner").as_str() ?? ""
+    if is_holding_path(path) && owner.len() > 0 { all.push(Holding { path: path.clone(), owner: owner.clone() }) }
+}
+
+priv fn endpoint_line(e: ballast.client.Endpoint) -> str {
+    let token = if e.token is .Some(t) { ballast.client.quote(t) } else { "null" }
+    "{\"host\":${ballast.client.quote(e.host)},\"token\":$token}\n"
+}
+
+priv fn endpoint_from(line: str) -> Option<ballast.client.Endpoint> {
+    let m = std.json.Value.parse(line) ?? std.json.Value.Null
+    if !m.is_object() { return .None }
+    let host = ballast.client.member(m, "host").as_str() ?? ""
+    try {
+        let e = ballast.client.parse_url("http://$host")?
+        if ballast.client.member(m, "token").as_str() is .Some(t) { e.token = .Some(t.clone()) }
+        .Some(e)
+    } catch {
+        ballast.client.Trouble { .. } => .None,
+    }
+}
+
+/// A process of its own group whose standard input only the server holds, so any end of the server closes it.
+priv fn start_helper(e: ballast.client.Endpoint) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    try {
+        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        std.sys.arg(mut cmd, HELPER_VERB)
+        let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+        let child = std.sys.spawn_io(cmd, options)?
+        let told = try {
+            child.write_all(std.bytes.of_str(endpoint_line(e)))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if told {
+            .Some(child)
+        } else {
+            (move child).abort()
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn note(mut s: Session, tool: str, frees: str, answer: std.json.Value) {
+    let line = if frees.len() > 0 { dropped_line(frees) } else if held(tool, answer) is .Some(h) { gained_line(h) } else { return }
+    if s.helpers.len() > 0 { s.helpers[0].write_all(std.bytes.of_str(line)) ?? () }
+}
+
+/// A helper that is not done in time is left to finish by itself.
+priv fn end_helper(move s: Session) needs { std.sys.Process } {
+    for child in move s.helpers {
+        child.close_stdin()
+        if (child.wait_within(HELPER_WAIT) ?? .None) is .Some(_) {
+            (move child).abort()
+        } else if (move child).detach() is .Err(left) {
+            (move left).child.abort()
+        }
+    }
+}
+
+priv fn take_input(mut inbox: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } {
+    loop {
+        for i in 0..inbox.len() {
+            if inbox.byte(i) == '\n' {
+                let line = inbox.to_str_range(0, i) ?? ""
+                inbox.consume(i + 1)
+                return .Some(line)
+            }
+        }
+        if (std.sys.Stdio.read_in_max(mut inbox, 65536) ?? 0) == 0 { return .None }
+    }
+}
+
+priv fn release(e: ballast.client.Endpoint, all: Vec<Holding>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let end = std.sys.Clock.now() + RELEASE_TIME
+    let kinds: Vec<str> = ["/reservations/", "/leases/"]
+    for kind in kinds {
+        for h in all {
+            if !h.path.starts_with(kind) { continue }
+            if std.sys.Clock.now() >= end { return }
+            let wait = if kind == "/leases/" { ",\"wait\":false" } else { "" }
+            let body = "{\"owner\":${ballast.client.quote(h.owner)}$wait}"
+            let reached = try {
+                let _ = ballast.client.send(e, "DELETE", h.path, .Some(body), CALL_TIMEOUT)?
+                true
+            } catch {
+                ballast.client.Trouble { .. } => false,
+            }
+            if !reached { return }
+        }
+    }
+}
+
+priv fn close_watcher(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    while (std.sys.Signals.try_recv(w) ?? .None) is .Some(_) {}
+    std.sys.Signals.close(move w) ?? ()
+}
+
+/// The hidden verb `mcp-session`. It reads what the server holds and releases what is left when the input ends.
+pub fn watch() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals } {
+    let wanted: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term]
+    if ballast.host.is_windows() { wanted.push(std.sys.Signal.Quit) }
+    let signals = std.sys.Signals.open(wanted) ?? return 1
+    defer close_watcher(move signals)
+    let inbox = std.bytes.Bytes.with_capacity(1024)
+    if take_input(mut inbox) is .Some(first) && endpoint_from(first) is .Some(e) {
+        let all: Vec<Holding> = []
+        loop {
+            let .Some(line) = take_input(mut inbox) else { break }
+            track(mut all, line)
+        }
+        release(e, all)
+    }
+    0
+}
+
+test "what an answer to a request for memory holds" {
+    let lease = std.json.Value.parse("{\"lease\":{\"lease_id\":\"lease-1\",\"owner\":\"a\"}}") ?? std.json.Value.Null
+    let hold = std.json.Value.parse("{\"reservation\":{\"reservation_id\":\"rsv-1\",\"owner\":\"b\"}}") ?? std.json.Value.Null
+    assert (held("acquire_lease", lease) ?? Holding { path: "", owner: "" }).path == "/leases/lease-1"
+    assert (held("reserve_memory", hold) ?? Holding { path: "", owner: "" }).path == "/reservations/rsv-1"
+    assert held("renew_reservation", hold) is .None
+    let bad = std.json.Value.parse("{\"reservation\":{\"reservation_id\":\"../drain\",\"owner\":\"b\"}}") ?? std.json.Value.Null
+    assert held("reserve_memory", bad) is .None
+}
+
+test "holdings are gained and dropped by line" {
+    let all: Vec<Holding> = []
+    track(mut all, gained_line(Holding { path: "/leases/lease-1", owner: "a" }))
+    track(mut all, gained_line(Holding { path: "/reservations/rsv-1", owner: "a" }))
+    track(mut all, dropped_line("/leases/lease-1"))
+    assert all.len() == 1 && all[0].path == "/reservations/rsv-1" && all[0].owner == "a"
+    track(mut all, "{\"gained\":\"/reservations/rsv-2\",\"own")
+    track(mut all, "{\"gained\":\"/reservations/../drain\",\"owner\":\"a\"}")
+    track(mut all, "{\"gained\":\"/status/x\",\"owner\":\"a\"}")
+    track(mut all, "nonsense")
+    assert all.len() == 1
+}
+
+test "the endpoint passes through its line" {
+    let e = endpoint_from("{\"host\":\"127.0.0.1:17999\",\"token\":\"t\"}")
+    assert e is .Some(_)
+    if e is .Some(x) { assert x.host == "127.0.0.1:17999" && (x.token ?? "") == "t" }
+    assert endpoint_from("{\"host\":\"example.org:1\",\"token\":null}") is .None
+    assert endpoint_from("{\"host\":") is .None
+}

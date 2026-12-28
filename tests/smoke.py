@@ -102,6 +102,11 @@ def over_mcp(d):
     failed_too, _ = agent.tool("release_reservation", owner="agent", reservation_id=body["reservation"]["reservation_id"])
     check("MCP: reserve and release memory", not failed and not failed_too, body)
     check("MCP: the server ends with its input", agent.close() == 0)
+    leaver = Agent(d)
+    failed, body = leaver.tool("reserve_memory", owner="agent", size="64MiB", ttl_s=300)
+    leaver.close()
+    left = d.call("GET", "/reservations", fresh=True)[1]
+    check("MCP: a disconnect releases what the session held", not failed and left == [], (body, left))
     stranger = Agent(d, token="x" * 32)
     failed, body = stranger.tool("acquire_lease", workload="steady", owner="agent")
     check("MCP: a wrong token is refused", failed and d.call("GET", "/leases")[1] == [], body)
