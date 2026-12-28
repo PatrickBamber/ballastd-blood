@@ -1,0 +1,123 @@
+namespace ballast.daemon
+
+priv const CALM_VM: str = r#"Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                    1000.
+Pages inactive:                               30000.
+Pages speculative:                              500.
+Pages purgeable:                               2000.
+File-backed pages:                            10000.
+Swapouts:                                        20.
+"#
+
+priv fn sysctl_text(level: u64) -> str {
+    "hw.memsize: 17179869184\nvm.pagesize: 16384\nkern.memorystatus_vm_pressure_level: $level\nkern.memorystatus_level: 56\nvm.swapusage: total = 30720.00M  used = 29591.00M  free = 1129.00M  (encrypted)\nvm.compressor.segment.total: 553549\nvm.compressor.segment.limit: 838860\nvm.compressor.swapper.swapfile_cnt: 30\n"
+}
+
+/// Stands in for `sysctl` and `vm_stat` on a Mac at the given level.
+layer CannedMac(level: u64): std.sys.Process {
+    fn run_status(command: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.Output {
+            status: .Code { code: 0 }
+            stdout: if command.program.ends_with("vm_stat") { CALM_VM.clone() } else { sysctl_text(level) }
+            stderr: ""
+            timed_out: false
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "unused" }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {}
+}
+
+priv fn engine_of() -> Engine fails { ConfigError } {
+    let cfg = parse_config("state_dir = \"state\"\n[advanced]\nmacos_vm_free_bytes = 0\n[[topology.pools]]\nid = \"unified\"\nkind = \"unified\"\ncapacity_bytes = \"8GiB\"\nfloor_bytes = \"1GiB\"\n[[topology.domains]]\nid = \"host\"\nkind = \"host\"\npool = \"unified\"\n")?
+    let pools = [ballast.core.Pool { capacity: 8589934592, floor: 1073741824, available: 8589934592 }].to_vec()
+    Engine {
+        cfg: cfg.clone()
+        core: ballast.core.Core { pools, queue_limit: 1 }
+        journal: Journal { path: "unused" }
+        boot: "boot"
+        self_path: "unused"
+        host_os: "macOS"
+    }
+}
+
+test "the guard of a Mac refuses at the warning and the critical level only" {
+    provide { std.Unsafe, std.sys.Clock.Fixed } {
+        provide { ballast.host.DynLib, ballast.host.Darwin, CannedMac(1) } {
+            let e = engine_of()?
+            assert e.strained() is .None
+        }
+        let levels: [u64; 2] = [2, 4]
+        for level in levels {
+            provide { ballast.host.DynLib, ballast.host.Darwin, CannedMac(level) } {
+                let e = engine_of()?
+                assert e.strained() is .Some(_)
+            }
+        }
+    }
+}
+
+test "an admission on a Mac under pressure fails with memory_thrashing" {
+    provide { std.Unsafe, std.sys.Clock.Fixed, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let levels: [u64; 2] = [2, 4]
+        for level in levels {
+            provide { ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin, CannedMac(level) } {
+                let e = engine_of()?
+                let blocked: (u64, str) = try { admit_under(e.strained())?; (0, "") } catch { Problem { status, code, .. } => (status.to_u64(), code.clone()) }
+                assert blocked == (503, "memory_thrashing")
+                if !ballast.host.is_macos() { continue }
+                let want = Want { conn: 1, is_lease: false, owner: "a", need: [1048576u64].to_vec(), since: 0 }
+                let refused: (u64, str) = try { let _ = attempt(mut e, mut want)?; (0, "") } catch { Problem { status, code, .. } => (status.to_u64(), code.clone()) }
+                assert refused == (503, "memory_thrashing")
+            }
+        }
+    }
+}
+
+priv fn session_verdict(e: Engine, session: str, begun: u64, now: u64) -> str {
+    try { e.admit_session(session, begun, now)?; "" } catch { Problem { code, .. } => code.clone() }
+}
+
+test "a closed session is refused for longer than a request of it can take" {
+    let e = engine_of()?
+    let longest = e.cfg.admission + 60 * SECOND
+    e.remember_closed("s1", SECOND)
+    e.forget_closed(SECOND + longest)
+    e.forget_closed(2 * SECOND + longest)
+    assert session_verdict(e, "s1", SECOND, SECOND + longest) == "session_closed"
+    assert session_verdict(e, "s2", SECOND, SECOND + longest) == ""
+    assert session_verdict(e, "s2", SECOND, SECOND + longest + 1) == "request_too_old"
+    let over = 2 * SECOND + longest + 60 * SECOND
+    e.forget_closed(over)
+    assert session_verdict(e, "s1", over, over) == "session_closed"
+    e.forget_closed(over + SECOND)
+    assert session_verdict(e, "s1", over, over) == "" && e.closed_sessions.len() == 0
+    assert session_verdict(e, "s1", SECOND, over) == "request_too_old"
+}
+
+test "the time of a closed session covers a long admission wait" {
+    let e = engine_of()?
+    e.cfg.admission = 3600 * SECOND
+    e.remember_closed("s1", 0)
+    e.forget_closed(3600 * SECOND)
+    e.forget_closed(3601 * SECOND)
+    assert session_verdict(e, "s1", 0, 3601 * SECOND) == "session_closed"
+    e.cfg.admission = SECOND
+    assert session_verdict(e, "s2", 0, 61 * SECOND) == ""
+}
+
+test "without room for another closed session all sessions are refused for a time" {
+    let e = engine_of()?
+    for i in 0..MOST_CLOSED_SESSIONS { e.closed_sessions.push(ClosedSession { id: "s$i", until: 1000 * SECOND }) }
+    e.remember_closed("s7", SECOND)
+    assert session_verdict(e, "new", SECOND, SECOND) == ""
+    e.remember_closed("late", SECOND)
+    assert e.closed_sessions.len() == MOST_CLOSED_SESSIONS
+    assert session_verdict(e, "late", SECOND, SECOND) == "too_many_sessions" && session_verdict(e, "s1", SECOND, SECOND) == "session_closed"
+    e.forget_closed(2000 * SECOND)
+    assert session_verdict(e, "late", 2000 * SECOND, 2000 * SECOND) == "too_many_sessions"
+    e.forget_closed(2001 * SECOND)
+    assert session_verdict(e, "new", 2001 * SECOND, 2001 * SECOND) == "" && e.closed_sessions.len() == 0
+}

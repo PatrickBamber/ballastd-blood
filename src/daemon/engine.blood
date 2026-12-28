@@ -10,8 +10,9 @@ pub const SETTLE_TIME: u64 = 5000000000
 /// The time that the memory counters of a stopped workload need to show that it is gone, with a margin.
 const VERIFY_TIME: u64 = 2500000000
 const LAST_TRY: u64 = 20000000
-const MOST_SWAP_RATE: u64 = 104857600
-const LEAST_SWAP_ROOM: u64 = 8589934592
+const MOST_CLOSED_SESSIONS: u64 = 65536
+const LONGEST_PATIENCE: u64 = 60000000000
+const SESSION_MARGIN: u64 = 60000000000
 pub const NEVER: u64 = 18446744073709551615
 pub const LAST_LOOK: u64 = 5000000000
 
@@ -74,6 +75,7 @@ pub struct Proc {
     reap_by: u64 = 0
     settle_by: u64 = 0
     waiters: Vec<u64> = []
+    session: Option<str> = .None
     seen: Vec<ballast.host.Being> = []
 }
 
@@ -85,6 +87,7 @@ pub struct Note {
     pid: Option<u32>
     ticks: u64
     inode: u64 = 0
+    session: Option<str> = .None
 }
 
 pub struct Ending {
@@ -106,6 +109,7 @@ pub struct Ending {
 pub struct Want {
     ticket: u64 = 0
     conn: u64
+    session: Option<str> = .None
     is_lease: bool
     owner: str
     need: Vec<u64>
@@ -166,6 +170,11 @@ pub struct Plan {
     priority: i64
 }
 
+pub struct ClosedSession {
+    id: str
+    until: u64
+}
+
 pub struct Engine {
     cfg: Config
     core: ballast.core.Core
@@ -175,6 +184,9 @@ pub struct Engine {
     wants: Vec<Want> = []
     drains: Vec<Drain> = []
     answers: Vec<Answer> = []
+    closed_sessions: Vec<ClosedSession> = []
+    sessions_full_until: u64 = 0
+    sessions_looked: u64 = 0
     journal: Journal
     nvml: ballast.host.Nvml = ballast.host.Nvml {}
     boot: str
@@ -496,14 +508,13 @@ pub fn Engine.sweep(mut e: Engine) needs { std.sys.Fs, std.sys.Clock, ballast.ho
 }
 
 /// The guard of macOS, which has no PSI. A figure that cannot be read refuses the admission.
-priv fn Engine.strained(mut e: Engine) -> Option<str> needs { std.sys.Clock, std.sys.Process, ballast.host.DynLib, ballast.host.Darwin } {
+fn Engine.strained(mut e: Engine) -> Option<str> needs { std.sys.Clock, std.sys.Process, ballast.host.DynLib, ballast.host.Darwin } {
     let now = std.sys.Clock.now()
     let seen = try {
-        let s = ballast.host.read_strain()?
-        e.swap_rate = e.swap_rate.next(now, s.swapped_out)
-        if s.reason is .None && e.swap_rate.rate >= MOST_SWAP_RATE { s.reason = .Some("macOS writes ${e.swap_rate.rate / 1048576} MiB/s to swap") }
-        if s.reason is .None && ballast.host.swap_room()? < LEAST_SWAP_ROOM { s.reason = .Some("less than 8 GiB of disk space is free for swap") }
-        s
+        let (counters, written) = ballast.host.read_strain()?
+        e.swap_rate = e.swap_rate.next(now, written)
+        let room = if e.cfg.limits.vm_free > 0 { ballast.host.swap_room()? } else { 0 }
+        ballast.host.strain_of(counters, written, e.swap_rate.rate, room, e.cfg.limits)
     } catch {
         ballast.host.ProbeError { detail } => ballast.host.Strain { reason: .Some("the memory pressure of this Mac cannot be read: $detail"), failed: true },
     }
@@ -937,7 +948,7 @@ priv fn grant_lease(mut e: Engine, w: Want, now: u64) -> Reply needs { std.sys.F
         },
     }
     let scope = if e.is_fake() || ballast.host.is_macos() { "" } else { "${e.parent}/$wid" }
-    e.procs.push(Proc { lease: id, wid: wid.clone(), spec: w.spec, scope: scope.clone() })
+    e.procs.push(Proc { lease: id, wid: wid.clone(), spec: w.spec, scope: scope.clone(), session: w.session.clone() })
     let at = e.procs.len() - 1
     let failed: Option<Problem> = try {
         commit(mut e, .Grant(e.core.jobs[e.core.job_at(id) ?? 0].clone()))?
@@ -983,7 +994,7 @@ priv fn grant_hold(mut e: Engine, w: Want, now: u64) -> Reply needs { std.sys.Fs
     } catch {
         r => fail e.refused(r, name, w.owner),
     }
-    e.notes.push(Note { id, label: w.label.clone(), created: now, cgroup: target.cgroup.clone(), pid: if target.pid == 0 { .None } else { .Some(target.pid) }, ticks: target.ticks, inode: target.inode })
+    e.notes.push(Note { id, label: w.label.clone(), created: now, cgroup: target.cgroup.clone(), pid: if target.pid == 0 { .None } else { .Some(target.pid) }, ticks: target.ticks, inode: target.inode, session: w.session.clone() })
     let at = e.notes.len() - 1
     try {
         commit(mut e, .Keep(e.core.holds[e.core.hold_at(id) ?? 0].clone()))?
@@ -1156,6 +1167,11 @@ priv fn barred(e: Engine, w: Want, label: str, victims: Vec<u64>, now: u64) -> O
     .None
 }
 
+/// Refuses an admission for what the guard found.
+priv fn admit_under(pressure: Option<str>) fails { Problem } {
+    if pressure is .Some(why) { fail problem(503, "memory_thrashing", "admission blocked: $why") }
+}
+
 priv fn attempt(mut e: Engine, mut w: Want) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin } fails { Problem } {
     let label = if w.is_lease { "${e.cfg.specs[w.spec].name}-${ballast.text.hex12(w.ticket)}" } else { hold_name(w.ticket) }
     if e.core.draining && w.is_lease { fail e.refused(.Draining, label, w.owner) }
@@ -1174,7 +1190,7 @@ priv fn attempt(mut e: Engine, mut w: Want) -> Option<Reply> needs { std.sys.Fs,
     }
     if w.target is .None && (w.cgroup is .Some(_) || w.pid is .Some(_)) { w.target = .Some(resolve(w.cgroup, w.pid)?) }
     if e.core.draining { fail e.refused(.Draining, label, w.owner) }
-    if e.thrashing() is .Some(why) { fail problem(503, "memory_thrashing", "admission blocked: $why") }
+    admit_under(e.thrashing())?
     e.sweep()?
     if w.target is .Some(target) { e.refuse_overlap(target, w.ticket)? }
     let now = std.sys.Clock.now()
@@ -1307,6 +1323,79 @@ pub fn Engine.forget(mut e: Engine, conn: u64) {
     }
     for t in gone { e.core.dequeue(t) }
     e.wants.retain({ w => w.conn != conn })
+}
+
+/// The longest time that a request of a session may take from its first byte until it reaches the admission: longer than
+/// any request before it on the same connection can wait for memory.
+priv fn session_request_time(e: Engine) -> u64 {
+    (if e.cfg.admission > LONGEST_PATIENCE { e.cfg.admission } else { LONGEST_PATIENCE }) + SESSION_MARGIN
+}
+
+/// Refuses a request for memory of a session that has ended. `begun` is when its first byte came: a request older than
+/// `session_request_time` is refused too, because the end of its session may be forgotten by then.
+pub fn Engine.admit_session(e: Engine, session: str, begun: u64, now: u64) fails { Problem } {
+    if e.closed_sessions.any({ c => c.id == session }) { fail problem(409, "session_closed", "the session of this request has ended") }
+    if now > begun + session_request_time(e) { fail problem(409, "request_too_old", "this request of a session took too long to arrive: send it again") }
+    if e.sessions_full_until > 0 { fail problem(503, "too_many_sessions", "too many sessions ended in a short time: requests of sessions are refused for now") }
+}
+
+/// Keeps the id of an ended session for longer than a request of it can take. When there is no room for the id, the
+/// requests of all sessions are refused for that time instead, because a late one could not be told from the others.
+pub fn Engine.remember_closed(mut e: Engine, session: str, now: u64) {
+    let until = now + session_request_time(e) + SESSION_MARGIN
+    for i in 0..e.closed_sessions.len() {
+        if e.closed_sessions[i].id == session {
+            e.closed_sessions[i].until = until
+            return
+        }
+    }
+    if e.closed_sessions.len() < MOST_CLOSED_SESSIONS {
+        e.closed_sessions.push(ClosedSession { id: session.clone(), until })
+    } else {
+        e.sessions_full_until = until
+    }
+}
+
+/// An id is forgotten only if its time was over at the previous look too. After the daemon or the machine was suspended,
+/// the requests that had already arrived are therefore read before the ids are forgotten.
+pub fn Engine.forget_closed(mut e: Engine, now: u64) {
+    let before = e.sessions_looked
+    e.closed_sessions.retain({ c => c.until > before })
+    if e.sessions_full_until <= before { e.sessions_full_until = 0 }
+    e.sessions_looked = now
+}
+
+/// Ends what was granted to a session, answered or not. Its id is remembered, so that a request of the session that is
+/// read only after this is refused. The journal does not name sessions: after a restart only the ids release.
+pub fn Engine.close_session(mut e: Engine, session: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin } {
+    e.remember_closed(session, std.sys.Clock.now())
+    let mine: Option<str> = .Some(session.clone())
+    let waiting: Vec<u64> = []
+    for w in e.wants {
+        if w.session == mine { waiting.push(w.conn) }
+    }
+    for conn in waiting {
+        e.forget(conn)
+        e.answers.push(Answer { conn, reply: problem(409, "session_closed", "the session of this request has ended").reply() })
+    }
+    let holds: Vec<(str, str)> = []
+    for n in e.notes {
+        if n.session == mine && e.core.hold_at(n.id) is .Some(i) { holds.push((hold_name(n.id), e.core.holds[i].owner.clone())) }
+    }
+    let leases: Vec<(str, str)> = []
+    for p in e.procs {
+        if p.session == mine && p.reason.len() == 0 && e.core.job_at(p.lease) is .Some(i) { leases.push((lease_name(p.lease), e.core.jobs[i].owner.clone())) }
+    }
+    let released: u64 = 0
+    for h in holds {
+        released += try { let _ = e.release_hold(h.0, h.1)?; 1 } catch { Problem { .. } => 0 }
+    }
+    let stopping: u64 = 0
+    for l in leases {
+        stopping += try { let _ = e.release_lease(l.0, l.1, false, 0)?; 1 } catch { Problem { .. } => 0 }
+    }
+    audit("event=session.close reservations=$released leases=$stopping")
+    Reply { status: 200, body: "{\"reservations\":$released,\"leases\":$stopping}" }
 }
 
 priv fn finish(mut e: Engine, at: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, std.sys.Process, ballast.host.Darwin } {
