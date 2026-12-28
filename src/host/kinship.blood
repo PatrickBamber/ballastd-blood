@@ -13,7 +13,7 @@ priv fn spaces(a: u32, b: u32) -> i64 needs { Kinship } {
 
 pub fn share_memory(a: u32, b: u32) -> bool needs { Kinship, DynLib, Darwin } {
     if a == b { return true }
-    if is_macos() { return descends(a, b) || descends(b, a) }
+    if is_macos() { return shares_with_ancestor(a, b) || shares_with_ancestor(b, a) }
     let order = spaces(a, b)
     if order < 0 { spaces(a, a) != 0 } else { order == 0 }
 }

@@ -106,5 +106,5 @@ A figure that is missing, repeated or malformed is an error. The sweep then fail
 as a zombie for that time. After a restart it is no longer the parent. Then the group counts as the workload's while its first process is there with the recorded start time, or
 while a member that was seen in it before still is. If nothing proves it either way, the charge stays and nothing is signalled.
 
-**Less exact than Linux.** Only the largest process of a workload is credited, since forked processes share pages and macOS counts them in each. For the same reason a process and its descendant
-cannot both be the target of a reservation. Two children of one parent can, and pages they still share count for both. A process that leaves the group of its workload is not stopped with it.
+**Less exact than Linux.** Only the largest process of a workload is credited, since forked processes share pages and macOS counts them in each. For the same reason a process and a child
+that it forked cannot both be the target of a reservation. A child that has called `exec` has a memory of its own and can. Two children of one parent can, and pages they still share count for both. A process that leaves the group of its workload is not stopped with it.

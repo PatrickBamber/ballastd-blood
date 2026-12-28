@@ -16,9 +16,11 @@ const BSD_INFO_SIZE: u64 = 136
 const RUSAGE_SIZE: u64 = 96
 const VOLUME_SIZE: u64 = 64
 const ZOMBIE: u32 = 5
+const CALLED_EXEC: u32 = 16384
 const GROUP_ROOT: str = "/ballast-pgrp/"
 
 /// One process. `born` is its start time in microseconds: with the pid it names one process for as long as the system runs.
+/// `fresh` says that it has called `exec`, which gave it a memory of its own. A forked child is not fresh until it does.
 @derive(Copy, Eq)
 pub struct Being {
     pid: u32
@@ -26,6 +28,7 @@ pub struct Being {
     group: u32
     born: u64
     zombie: bool
+    fresh: bool = false
 }
 
 /// `members` are the live ones. `proven` says that the group is the one that was started, not a later one with its id.
@@ -55,6 +58,7 @@ priv fn being_in(b: Vec<u8>) -> Being {
         group: word(b, 100)
         born: long(b, 120) * 1000000 + long(b, 128)
         zombie: word(b, 4) == ZOMBIE
+        fresh: word(b, 0) & CALLED_EXEC != 0
     }
 }
 
@@ -187,14 +191,16 @@ pub fn group_memory(group: Group) -> u64 needs { DynLib, Darwin } fails { ProbeE
 }
 
 /// A child shares the pages it got from its parent for as long as neither writes to them, and macOS has no figure that
-/// divides them. So a process and one that descends from it are one target.
-pub fn descends(low: u32, high: u32) -> bool needs { DynLib, Darwin } {
+/// divides them. So a process and one that descends from it are one target, unless one of those in between, or the lower one
+/// itself, has called `exec`: nothing that it got from its parent is left then.
+pub fn shares_with_ancestor(low: u32, high: u32) -> bool needs { DynLib, Darwin } {
     let at = low
     for _ in 0..64 {
         if at == high { return true }
         if at < 2 { return false }
         let found = being(at) ?? return true
         let .Some(b) = found else { return false }
+        if b.fresh { return false }
         at = b.parent
     }
     true
@@ -253,4 +259,7 @@ test "the facts of a process are read from where macOS puts them" {
     b[120] = 2
     b[128] = 3
     assert being_in(b) == Being { pid: 12345, parent: 1, group: 7, born: 2000003, zombie: true }
+    b[0] = 16
+    b[1] = 64
+    assert being_in(b).fresh
 }

@@ -437,7 +437,7 @@ def refused_as_counted_twice(answer):
 
 @both
 def memory_is_never_attributed_twice(port):
-    job, other, stranger = eater(50), eater(50), eater(1)
+    job, other = eater(50), eater(50)
     try:
         with roomy(port) as d:
             status, first = reserve(d, "1GiB", pid=job.pid)
@@ -472,12 +472,12 @@ def memory_is_never_attributed_twice(port):
                 (409, attribute(second, "z", pid=other.pid)),
                 (200, attribute(second, "b", pid=other.pid)),
                 (200, attribute(second, "b", pid=other.pid)),
-                (409, attribute(second, "b", pid=stranger.pid)),
+                (409, attribute(second, "b", pid=os.getpid())),
             ):
                 assert answer[0] == want, (want, answer)
             assert len(held(d)) == 2
     finally:
-        for child in (job, other, stranger):
+        for child in (job, other):
             child.kill()
             child.wait()
 
@@ -1809,6 +1809,45 @@ def a_process_and_its_child_are_one_target(port):
             refused_as_counted_twice(reserve(d, "1GiB", "b", pid=job.pid))
         finally:
             os.kill(int(child), signal.SIGKILL)
+
+
+@own
+def a_workload_shares_no_memory_with_who_started_it(port):
+    """The daemon and its parents are ancestors of each workload, but `exec` gave the workload a memory of its own."""
+    with roomy(port) as d:
+        assert acquire(d, "small")[0] == 201
+        for number, pid in enumerate((d.pid, os.getpid())):
+            granted(reserve(d, "1GiB", f"o{number}", pid=pid))
+        time.sleep(1.2)
+        assert all(h["usage_bytes"] is not None for h in held(d).values()), held(d)
+        refused_as_counted_twice(reserve(d, "1GiB", "in", pid=max(pids_of(d))))
+
+
+@own
+@macos("Linux has a proportional share of each page and measures both")
+def a_forked_child_in_a_workload_is_one_target_with_its_parent_there(port):
+    code = f"{filled(50)}import os; os.fork(); time.sleep(600)"
+    with roomy(port, launches("forks", sys.executable, "-I", "-c", code)) as d:
+        assert acquire(d, "forks")[0] == 201
+        for _ in range(100):
+            inside = pids_of(d)
+            if len(inside) == 2:
+                break
+            time.sleep(0.05)
+        assert len(inside) == 2, inside
+        for pid in inside:
+            refused_as_counted_twice(reserve(d, "1GiB", "b", pid=pid))
+
+
+@own
+@macos("read from the cgroup of the helper on Linux")
+def the_helper_says_why_it_failed(port):
+    """The size of the environment moves the stack, where macOS looks for the number of the descriptor that the reason goes to."""
+    for size in range(0, 240, 8):
+        env = {**os.environ, "PADDING": "x" * size}
+        for args, why in ((["-", "--", "/no/such"], b"exec"), (["-", "--", "/no/such", "argument"], b"exec"), (["-"], b"usage")):
+            out = subprocess.run([BLOOD, "enter", *args], input=b"\1", capture_output=True, timeout=10, env=env)
+            assert (out.returncode, out.stdout) == (127, why), (size, args, out)
 
 
 @own
