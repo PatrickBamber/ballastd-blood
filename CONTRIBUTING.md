@@ -10,12 +10,13 @@
 
 ## Platform support
 
-Linux is supported since `v0.1.0` and macOS on Apple Silicon since `v0.2.0`. Windows is planned for `v0.3.0` and does not work yet.
+Main supports Linux, macOS on Apple Silicon and Windows. Linux is released as `v0.1.0`. macOS and Windows are not tagged or released:
+they landed without a version bump or a tag, so a binary built from main reports 0.2.0.
 
 ## Development setup
 
-The build needs Linux or macOS on Apple Silicon, Clang 16 or newer, and Blood 0.0.25. The README describes the build, the tests and the
-model checker, on Linux both inside the no-network container (`sandbox/run.sh`) and directly.
+The build needs Linux, macOS on Apple Silicon or Windows, Clang 16 or newer, and Blood 0.0.25. The README describes the build and the tests
+on each, and the model checker on Linux and macOS. On Linux they run inside the no-network container (`sandbox/run.sh`) or directly.
 
 ```sh
 blood pkg fetch
@@ -25,10 +26,20 @@ blood build ballast.main -o build/ballastd-blood
 sh spec/run.sh
 python3 spec/mutants.py
 bash scripts/hygiene.sh
+bash scripts/hygiene.sh --history
+bash scripts/docs-check.sh
+bash scripts/install-smoke.sh build/ballastd-blood
 ```
 
-CI runs the same steps on a GitHub-hosted Linux runner, and all but the deliberate faults on a macOS arm64 runner. On both it also puts
-the real daemon through its tests. The parsers of the macOS tools are tested on both.
+On Windows the steps are in [docs/windows.md](docs/windows.md), and the smoke script is:
+
+```powershell
+scripts/install-smoke.ps1 -Binary build/ballastd-blood.exe
+```
+
+CI runs the check, the unit tests, the build and the model checker on GitHub-hosted Linux and macOS arm64 runners, and the deliberate
+faults on Linux only. On Windows it runs the check, the unit tests and the build. On all three it also puts the real daemon through its
+tests. The parsers of the macOS tools are unit tests, so they run on all three.
 
 ## Licence
 

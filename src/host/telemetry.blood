@@ -244,11 +244,6 @@ pub fn read_scope(scope: str, seen: Vec<Being>) -> ScopeMemory needs { std.sys.F
     ScopeMemory { working_set: if used > cache { used - cache } else { 0 }, populated, removed: false }
 }
 
-pub fn read_limit(scope: str) -> Option<u64> needs { std.sys.Fs } fails { ProbeError } {
-    let .Some(text) = slurp_or_gone("$CGROUP_ROOT$scope/memory.max")? else { return .None }
-    if text.trim() == "max" { .None } else { .Some(count(text)?) }
-}
-
 /// A process group is gone with its last member. One that cannot be told from a later group with its id is `Pinned`: its
 /// memory stays charged and nothing is sent to it.
 pub fn scope_state(scope: str, seen: Vec<Being>) -> ScopeState needs { std.sys.Fs, DynLib, Darwin } fails { ProbeError } {

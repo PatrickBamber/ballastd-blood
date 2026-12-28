@@ -33,11 +33,3 @@ pub fn Problem.reply(p: Problem) -> Reply {
     j.close()
     Reply { status: p.status, body: (move j).done(), retry: p.retry }
 }
-
-pub fn store_problem(e: StoreError) -> Problem {
-    problem(503, "state_store_error", e.detail)
-}
-
-pub fn probe_problem(e: ballast.host.ProbeError) -> Problem {
-    problem(503, "probe_error", e.detail)
-}

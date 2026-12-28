@@ -30,7 +30,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           git config --global core.autocrlf false
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         shell: pwsh
@@ -109,6 +109,14 @@ jobs:
           $machine = [System.BitConverter]::ToUInt16($bytes, $header + 4)
           if ($machine -ne 0x8664) { throw ("PE machine is 0x{0:X4}, not AMD64" -f $machine) }
           "PE machine AMD64"
+
+      - name: Install, upgrade and uninstall smoke
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./scripts/install-smoke.ps1 -Binary build/ballastd-blood.exe
+          if ($LASTEXITCODE -ne 0) { throw "install smoke exited $LASTEXITCODE" }
 
       - name: Windows behaviour tests
         shell: pwsh
