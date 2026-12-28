@@ -75,6 +75,8 @@ All new behaviour tests fail on the old binary. Forced compaction damaged its st
 
 ## Benchmark
 
+Benchmark commit: not recorded. The figures are from the binary of fix round 2, and the first commit of this repository already holds the report of fix round 3, so the measured commit predates the published history.
+
 Same machine, session, client, configuration, transport (loopback HTTP, a new connection for each request) and kernel files for telemetry. 10 rounds for each daemon, order alternating, one daemon at a time. Both ran outside the no-network container, because they need cgroups that systemd delegates.
 
 ### Latency, in ms **[M]**
