@@ -18,8 +18,6 @@
   <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.25" src="https://img.shields.io/badge/blood-0.0.25-b7413e?style=flat"></a>
 </p>
 
-# ballastd-blood
-
 Parallel AI coding agents (Claude Code, Codex and similar) and local models compete for memory on a machine where
 CPU and GPU share it. The daemon hands out leases and memory reservations for that work, and it admits new work
 only when it fits above a safety floor.
