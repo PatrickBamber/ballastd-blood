@@ -181,7 +181,7 @@ priv fn read_spec(c: Config, w: toml.Value, policies: toml.Value) -> Spec fails 
         }
     }
     let cwd = text_of(launch, "$at.launch", "cwd")? ?? ""
-    if cwd.len() > 0 && !cwd.starts_with("/") { fail bad("$at.launch.cwd must be an absolute path") }
+    if cwd.len() > 0 && !ballast.host.is_absolute(cwd) { fail bad("$at.launch.cwd must be an absolute path") }
     let charge: Vec<u64> = []
     let declared: Vec<bool> = []
     let pool_charge: Vec<u64> = []

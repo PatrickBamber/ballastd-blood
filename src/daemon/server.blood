@@ -6,6 +6,9 @@ pub const FIRST_CONN: u64 = 16
 pub const MAX_CONNS: u64 = 256
 pub const HEAD_TIME: u64 = 10000000000
 pub const IDLE_TIME: u64 = 75000000000
+/// Windows has no descriptor for signals, so the loop looks for them this often.
+const SIGNAL_LOOK: u64 = 200000000
+const DRAIN_TIME: u64 = 2000000000
 
 pub struct Conn {
     id: u64
@@ -17,6 +20,7 @@ pub struct Conn {
     gone: bool = false
     last: u64
     writes: bool = false
+    drains: bool = false
 }
 
 pub struct Server {
@@ -59,6 +63,17 @@ priv fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs
     }
 }
 
+/// Windows discards an answer that is still under way when a socket with unread input is closed. So the sending side is
+/// closed first, and what the client still sends is dropped, for `DRAIN_TIME` at most.
+priv fn half_close(mut c: Conn) needs { std.sys.Net } {
+    if c.drains { return }
+    c.drains = true
+    c.inbox.clear()
+    let f = std.os.from_raw(c.fd)
+    std.sys.Net.shutdown_write(f) ?? ()
+    let _ = std.os.into_raw(move f)
+}
+
 priv fn flush(mut c: Conn, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
     let sent: u64 = 0
     let f = std.os.from_raw(c.fd)
@@ -82,7 +97,9 @@ priv fn flush(mut c: Conn, mut poll: std.sys.Poller) needs { std.sys.Net, std.sy
         std.sys.Poll.modify(mut poll, c.fd, std.sys.Token { raw: c.id }, interest) ?? ()
         c.writes = writes
     }
-    if !writes && c.closing && !c.parked { c.gone = true }
+    if !writes && c.closing && !c.parked {
+        if ballast.host.is_windows() { half_close(mut c) } else { c.gone = true }
+    }
 }
 
 priv fn receive(mut c: Conn) needs { std.sys.Net } {
@@ -96,6 +113,7 @@ priv fn receive(mut c: Conn) needs { std.sys.Net } {
         },
     }
     let _ = std.os.into_raw(move f)
+    if c.drains { c.inbox.clear() }
     if c.inbox.len() > MAX_HEAD + MAX_BODY + 65536 { c.gone = true }
 }
 
@@ -166,7 +184,7 @@ priv fn bury(mut s: Server, mut poll: std.sys.Poller, now: u64) needs { std.sys.
     let i: u64 = 0
     while i < s.conns.len() {
         let quiet = now - (if s.conns[i].last < now { s.conns[i].last } else { now })
-        let limit = if s.conns[i].inbox.len() > 0 { HEAD_TIME } else { IDLE_TIME }
+        let limit = if s.conns[i].drains { DRAIN_TIME } else if s.conns[i].inbox.len() > 0 { HEAD_TIME } else { IDLE_TIME }
         if !s.conns[i].parked && quiet > limit { s.conns[i].gone = true }
         if s.conns[i].gone {
             let id = s.conns[i].id
@@ -187,12 +205,17 @@ pub fn run(mut s: Server, listener: i32, signals: std.sys.SignalWatcher, mut pol
         let now = std.sys.Clock.now()
         let wake = s.engine.next_wake()
         let wait = if wake > now { wake - now } else { 0 }
+        if ballast.host.is_windows() && wait > SIGNAL_LOOK { wait = SIGNAL_LOOK }
         try {
             let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(wait))?
         } catch {
             std.sys.IoError { .. } => ready = [],
         }
         s.engine.reap()
+        if ballast.host.is_windows() && (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) && !s.stopping {
+            s.stopping = true
+            s.engine.shut_down()
+        }
         for ev in ready {
             if ev.token.raw == LISTENER {
                 accept_all(mut s, mut poll, listener)
@@ -202,7 +225,7 @@ pub fn run(mut s: Server, listener: i32, signals: std.sys.SignalWatcher, mut pol
                     s.engine.shut_down()
                 }
             } else if conn_at(s, ev.token.raw) is .Some(at) {
-                s.conns[at].last = std.sys.Clock.now()
+                if !s.conns[at].drains { s.conns[at].last = std.sys.Clock.now() }
                 if ev.readable || ev.hangup || ev.error { receive(mut s.conns[at]) }
                 if !s.conns[at].gone { serve_requests(mut s, at) }
                 if !s.conns[at].gone { flush(mut s.conns[at], mut poll) }

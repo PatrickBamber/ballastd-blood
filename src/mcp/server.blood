@@ -1,6 +1,7 @@
 namespace ballast.mcp
 
 const MAX_LINE: u64 = 1048576
+const INPUT_LOOK: u64 = 20000000
 const MAX_PENDING: u64 = 64
 
 struct Pending { token: u64, exchange: ballast.client.Exchange, id: str, tool: str, batch: u64 }
@@ -305,6 +306,8 @@ pub fn serve(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.P
     let ready: Vec<std.sys.PollEvent> = []
     while !ended || s.pending.len() > 0 || inbox.len() > 0 {
         let input = !ended && !watched
+        let looks = input && s.pending.len() > 0 && ballast.host.is_windows()
+        if looks { input = ballast.host.input_waits() }
         if ended && s.pending.len() == 0 && inbox.len() > 0 { inbox.push_byte('\n') }
         if !input && !(ended && s.pending.len() == 0) {
             let now = std.sys.Clock.now()
@@ -313,6 +316,7 @@ pub fn serve(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.P
                 let left = if p.exchange.deadline > now { p.exchange.deadline - now } else { 0 }
                 until = .Some(if until is .Some(u) && u < left { u } else { left })
             }
+            if looks && (until is .None || (until ?? 0) > INPUT_LOOK) { until = .Some(INPUT_LOOK) }
             let _ = std.sys.Poll.wait(mut poll, mut ready, until) ?? 0
             for ev in ready {
                 if ev.token.raw == 1 { input = true }

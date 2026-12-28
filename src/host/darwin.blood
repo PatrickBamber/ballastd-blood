@@ -63,6 +63,7 @@ priv fn being_in(b: Vec<u8>) -> Being {
 }
 
 priv fn symbol(name: std.ffi.CStr) -> u64 needs { DynLib } fails { ProbeError } {
+    if std.os.target() is .Windows { fail ProbeError { detail: "this system has no libproc" } }
     let found = DynLib.sym(EVERY_LIBRARY, name)
     if found == 0 { fail ProbeError { detail: "this system has no libproc" } }
     found
@@ -93,6 +94,7 @@ pub fn parse_group_scope(scope: str) -> Option<(u32, u64)> {
 }
 
 priv fn is_there(group: u32) -> bool needs { Darwin } {
+    if std.os.target() is .Windows { return false }
     try {
         let _ = Darwin.signal_group(group.to_i32(), 0)?
         true
@@ -143,6 +145,7 @@ pub fn judge(all: Vec<Being>, foreign: bool, id: u32, born: u64, seen: Vec<Being
 }
 
 pub fn look_at_group(scope: str, seen: Vec<Being>) -> Group needs { DynLib, Darwin } fails { ProbeError } {
+    if std.os.target() is .Windows { fail ProbeError { detail: "Windows has no process groups" } }
     let .Some(named) = parse_group_scope(scope) else { return Group { members: [], proven: true } }
     let all: Vec<Being> = []
     let foreign = false
@@ -160,6 +163,7 @@ pub fn look_at_group(scope: str, seen: Vec<Being>) -> Group needs { DynLib, Darw
 
 /// Sends a signal to a proven group only: an id that may belong to somebody else by now is left alone.
 pub fn signal_group(scope: str, seen: Vec<Being>, number: i32) needs { DynLib, Darwin } {
+    if std.os.target() is .Windows { return }
     let .Some(named) = parse_group_scope(scope) else { return }
     let group = look_at_group(scope, seen) ?? return
     if group.proven && group.members.len() > 0 {

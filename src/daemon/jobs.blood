@@ -1,0 +1,63 @@
+namespace ballast.daemon
+
+priv fn launch_text(cwd: str, argv: Vec<str>, env: Vec<str>) -> Option<str> {
+    let out = "$cwd\0${argv.len()}"
+    let parts: Vec<str> = [cwd.clone()]
+    for a in argv { parts.push(a.clone()) }
+    for pair in env { parts.push(pair.clone()) }
+    for i in 0..parts.len() {
+        if parts[i].contains("\0") { return .None }
+        if i > 0 {
+            out.push("\0")
+            out.push(parts[i])
+        }
+    }
+    .Some(out)
+}
+
+/// Starts a workload in the job behind `base`. There is no launch helper: Windows puts a new process into its job.
+priv fn launch_in_job(s: Spec, base: str) -> (u32, u64) needs { std.sys.Fs } fails { Problem } {
+    let text = launch_text(s.cwd, s.argv, s.env) ?? fail problem(502, "start_failed", "a launch setting contains a NUL")
+    try {
+        std.sys.Fs.write("$base/job.launch", std.bytes.of_str(text))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail problem(502, "start_failed", "cannot start ${s.argv[0]}: ${kind.message()}"),
+    }
+    let leader = (ballast.host.slurp("$base/job.leader") ?? "").trim().split(" ")
+    if leader.len() != 2 { fail problem(502, "start_failed", "the workload has no first process") }
+    let pid = std.num.parse_u32(leader[0]) ?? 0
+    let ticks = std.num.parse_u64(leader[1]) ?? 0
+    if pid == 0 || ticks == 0 { fail problem(502, "start_failed", "the workload has no first process") }
+    (pid, ticks)
+}
+
+priv fn interrupt_job(scope: str) needs { std.sys.Fs } {
+    ballast.host.put("${ballast.host.CGROUP_ROOT}$scope/job.interrupt", "1") ?? ()
+}
+
+pub fn Engine.reap_jobs(mut e: Engine) needs { std.sys.Fs } {
+    for i in 0..e.procs.len() {
+        if !e.procs[i].ours || e.procs[i].exit is .Some(_) { continue }
+        let said = (ballast.host.slurp("${ballast.host.CGROUP_ROOT}${e.procs[i].scope}/job.exit_code") ?? "").trim()
+        let code = std.num.parse_u64(said) ?? continue
+        e.procs[i].exit = .Some(Exit { code: .Some(code) })
+    }
+}
+
+/// Whether memory pressure can stop an admission. Windows has no figure for it.
+pub fn Engine.has_guard(e: Engine) -> bool {
+    e.cfg.psi_guard && (e.is_fake() || !ballast.host.is_windows())
+}
+
+priv fn write_no_pressure(mut j: ballast.text.Json) {
+    j.open()
+    j.raw("\"enabled\":false,\"thrashing\":null,\"reason\":\"Windows has no figure for memory pressure\"")
+    j.raw("\"some_avg10\":null,\"full_avg10\":null,\"some_limit\":null,\"full_limit\":null,\"level\":null,\"available_percent\":null,\"errors\":[]")
+    j.close()
+}
+
+test "a launch names each part once and refuses a NUL" {
+    let count: u64 = 2
+    assert launch_text("C:\\x", ["a.exe", "b c"], ["K=v"]) == .Some("C:\\x\0$count\0a.exe\0b c\0K=v")
+    assert launch_text("", ["a.exe", "x\0y"], []) is .None
+}

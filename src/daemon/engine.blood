@@ -513,7 +513,7 @@ priv fn Engine.strained(mut e: Engine) -> Option<str> needs { std.sys.Clock, std
 }
 
 pub fn Engine.thrashing(mut e: Engine) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ballast.host.DynLib, ballast.host.Darwin } {
-    if !e.cfg.psi_guard || e.is_fake() { return .None }
+    if !e.has_guard() || e.is_fake() { return .None }
     if ballast.host.is_macos() { return e.strained() }
     let p = ballast.host.read_pressure() ?? return .None
     let some = p.some_avg10
@@ -732,6 +732,7 @@ priv fn launch(mut e: Engine, at: u64, spec: u64, scope: str) -> (u32, u64) need
             std.sys.IoError { .. } => fail problem(502, "driver_error", "cannot create workload scope $scope"),
         }
     }
+    if ballast.host.is_windows() { return launch_in_job(e.cfg.specs[spec], base)? }
     let args: Vec<str> = ["enter", if grouped { GATE } else { "$base/cgroup.procs" }, "--"]
     for a in e.cfg.specs[spec].argv { args.push(a.clone()) }
     let env: Vec<str> = []
@@ -790,6 +791,10 @@ priv fn launch(mut e: Engine, at: u64, spec: u64, scope: str) -> (u32, u64) need
 }
 
 priv fn signal_scope(scope: str, seen: Vec<ballast.host.Being>) needs { std.sys.Fs, std.sys.Process, ballast.host.DynLib, ballast.host.Darwin } {
+    if ballast.host.is_windows() {
+        interrupt_job(scope)
+        return
+    }
     if ballast.host.is_macos() {
         ballast.host.signal_group(scope, seen, SIGTERM)
         return
@@ -1371,7 +1376,11 @@ priv fn Engine.reap_group(mut e: Engine, at: u64) needs { Reap, ballast.host.Dyn
     if Reap.any(e.procs[at].pid.to_i32(), mut status, 1) > 0 { e.procs[at].exit = .Some(exit_of(status)) }
 }
 
-pub fn Engine.reap(mut e: Engine) needs { Reap, ballast.host.DynLib, ballast.host.Darwin } {
+pub fn Engine.reap(mut e: Engine) needs { Reap, std.sys.Fs, ballast.host.DynLib, ballast.host.Darwin } {
+    if std.os.target() is .Windows {
+        e.reap_jobs()
+        return
+    }
     if ballast.host.is_macos() {
         for i in 0..e.procs.len() { e.reap_group(i) }
         return
