@@ -1,0 +1,381 @@
+namespace ballast.host
+
+const SYSCTL: str = "/usr/sbin/sysctl"
+const VM_STAT: str = "/usr/bin/vm_stat"
+const TOOL_TIME: u64 = 5000000000
+
+/// What `vm_stat` counts, in pages of `page_size` bytes.
+@derive(Copy)
+pub struct VmStat {
+    page_size: Option<u64>
+    available: u64
+    file_backed: u64
+    swapped_out: u64
+}
+
+/// The figures of one `sysctl` call. The compressor keys are optional because not every macOS has them.
+pub struct MacCounters {
+    total: u64
+    page_size: u64
+    level: u64
+    percent: u64
+    swap_total: u64
+    swap_used: u64
+    segments: Option<u64>
+    segment_limit: Option<u64>
+    swap_files: Option<u64>
+}
+
+/// The state of memory as macOS reports it. `reason` says why no workload may be admitted now.
+pub struct Strain {
+    level: str = ""
+    percent: Option<u64> = .None
+    swapped_out: u64 = 0
+    reason: Option<str> = .None
+    failed: bool = false
+}
+
+priv fn bad(what: str) -> ProbeError {
+    ProbeError { detail: "$what is missing or malformed" }
+}
+
+priv fn number(text: str, what: str) -> u64 fails { ProbeError } {
+    let body = text.trim()
+    if body.len() == 0 { fail bad(what) }
+    for i in 0..body.len() {
+        if body.byte(i) < '0' || body.byte(i) > '9' { fail bad(what) }
+    }
+    std.num.parse_u64(body) ?? fail bad(what)
+}
+
+/// The value after `name:`. A name that is not there gives nothing, and one that is there twice is an error.
+priv fn row(text: str, name: str) -> Option<str> fails { ProbeError } {
+    let found: Option<str> = .None
+    for line in text.lines() {
+        if line.len() > name.len() && line.starts_with(name) && line.byte(name.len()) == ':' {
+            if found is .Some(_) { fail bad(name) }
+            found = .Some(line[name.len() + 1..].clone().trim())
+        }
+    }
+    found
+}
+
+priv fn need_row(text: str, name: str) -> str fails { ProbeError } {
+    row(text, name)? ?? fail bad(name)
+}
+
+priv fn pages(text: str, name: str) -> u64 fails { ProbeError } {
+    let value = need_row(text, name)?
+    let end = if value.ends_with(".") { value.len() - 1 } else { value.len() }
+    number(value[..end].clone(), name)?
+}
+
+priv fn header_page_size(text: str) -> Option<u64> fails { ProbeError } {
+    let mark = "(page size of "
+    for line in text.lines() {
+        for i in 0..line.len() {
+            if line.byte(i) == '(' && line[i..].starts_with(mark) {
+                let tail = line[i + mark.len()..].clone()
+                let end = tail.find_byte_in(0, tail.len(), ' ')
+                return .Some(number(tail[..end].clone(), "the page size of vm_stat")?)
+            }
+        }
+    }
+    .None
+}
+
+priv fn least(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn most(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+/// Purgeable pages are also on the active or the inactive list, and `vm_stat` does not say on which. The larger of the
+/// two counts none of them twice.
+pub fn parse_vm_stat(text: str) -> VmStat fails { ProbeError } {
+    let free = pages(text, "Pages free")?
+    let inactive = pages(text, "Pages inactive")?
+    let speculative = pages(text, "Pages speculative")?
+    let purgeable = pages(text, "Pages purgeable")?
+    let file_backed = pages(text, "File-backed pages")?
+    VmStat {
+        page_size: header_page_size(text)?
+        available: least(free + speculative + most(inactive, purgeable), free + purgeable + file_backed)
+        file_backed
+        swapped_out: pages(text, "Swapouts")?
+    }
+}
+
+/// A figure such as `724.25M`, in bytes.
+priv fn mebibytes(text: str) -> u64 fails { ProbeError } {
+    let what = "vm.swapusage"
+    if text.len() < 5 || !text.ends_with("M") { fail bad(what) }
+    let dot = text.len() - 4
+    if text.byte(dot) != '.' { fail bad(what) }
+    let whole = number(text[..dot].clone(), what)?
+    let part = number(text[dot + 1..text.len() - 1].clone(), what)?
+    if whole > 1099511627776 { fail bad(what) }
+    (whole * 100 + part) * 1048576 / 100
+}
+
+pub fn parse_swap_usage(text: str) -> (u64, u64) fails { ProbeError } {
+    let words: Vec<str> = []
+    for w in text.trim().split(" ") {
+        if w.len() > 0 { words.push(w.clone()) }
+    }
+    if words.len() < 9 || words[0] != "total" || words[1] != "=" || words[3] != "used" || words[4] != "=" || words[6] != "free" || words[7] != "=" { fail bad("vm.swapusage") }
+    let total = mebibytes(words[2])?
+    (total, least(total, mebibytes(words[5])?))
+}
+
+priv fn optional(text: str, name: str) -> Option<u64> fails { ProbeError } {
+    if row(text, name)? is .Some(value) { .Some(number(value, name)?) } else { .None }
+}
+
+pub fn parse_mac_counters(text: str) -> MacCounters fails { ProbeError } {
+    let total = number(need_row(text, "hw.memsize")?, "hw.memsize")?
+    let page_size = number(need_row(text, "vm.pagesize")?, "vm.pagesize")?
+    if total == 0 { fail bad("hw.memsize") }
+    if page_size == 0 { fail bad("vm.pagesize") }
+    let level = number(need_row(text, "kern.memorystatus_vm_pressure_level")?, "kern.memorystatus_vm_pressure_level")?
+    if level != 1 && level != 2 && level != 4 { fail bad("kern.memorystatus_vm_pressure_level") }
+    let percent = number(need_row(text, "kern.memorystatus_level")?, "kern.memorystatus_level")?
+    if percent > 100 { fail bad("kern.memorystatus_level") }
+    let swap = parse_swap_usage(need_row(text, "vm.swapusage")?)?
+    let segment_limit = optional(text, "vm.compressor.segment.limit")?
+    if segment_limit == .Some(0) { fail bad("vm.compressor.segment.limit") }
+    MacCounters {
+        total
+        page_size
+        level
+        percent
+        swap_total: swap.0
+        swap_used: swap.1
+        segments: optional(text, "vm.compressor.segment.total")?
+        segment_limit
+        swap_files: optional(text, "vm.compressor.swapper.swapfile_cnt")?
+    }
+}
+
+/// The lowest of three estimates, none of which is safe alone: free and inactive pages, free and file-backed pages, and
+/// the share of memory that the kernel itself calls available.
+pub fn mac_memory(vm: VmStat, c: MacCounters) -> Memory fails { ProbeError } {
+    if vm.page_size is .Some(size) && size != c.page_size {
+        fail ProbeError { detail: "vm_stat counts pages of $size bytes, but vm.pagesize is ${c.page_size}" }
+    }
+    let most_pages = c.total / c.page_size
+    let by_pages = least(vm.available, most_pages) * c.page_size
+    Memory {
+        total: c.total
+        available: least(by_pages, c.total / 100 * c.percent + c.total % 100 * c.percent / 100)
+        swap_total: c.swap_total
+        swap_free: c.swap_total - c.swap_used
+        file_cache: least(vm.file_backed, most_pages) * c.page_size
+    }
+}
+
+pub fn level_name(level: u64) -> str {
+    if level == 1 { "normal" } else if level == 2 { "warning" } else { "critical" }
+}
+
+/// The limits are the defaults of the Python ballastd. The level alone is not enough: a Mac can stop when the segments of
+/// its compressor run out or when it cannot swap, while the level is still normal.
+pub fn strain_of(c: MacCounters, swapped_out: u64) -> Strain {
+    let level = level_name(c.level)
+    let reason: Option<str> = .None
+    if c.level != 1 {
+        reason = .Some("macOS reports memory pressure ($level)")
+    } else if c.segments is .Some(used) && c.segment_limit is .Some(limit) && used * 100 >= limit * 60 {
+        reason = .Some("the memory compressor uses $used of $limit segments")
+    } else if c.swap_used >= c.total / 2 {
+        reason = .Some("swap in use is at least half of the memory")
+    } else if c.swap_files is .Some(files) && files >= 8 {
+        reason = .Some("$files swap files are in use")
+    }
+    Strain { level, percent: .Some(c.percent), swapped_out, reason }
+}
+
+/// `allowed` is how many of the asked keys this macOS may lack: `sysctl` prints the others and exits with that number.
+priv fn tool(program: str, args: Vec<str>, allowed: u64) -> str needs { std.sys.Process } fails { ProbeError } {
+    let cmd = std.sys.Command {
+        program: program.clone()
+        args: args.clone()
+        cwd: "/"
+        env: .Some(["LC_ALL=C", "TZ=UTC0"].to_vec())
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: TOOL_TIME
+        raw_win_args: .None
+    }
+    let done = std.sys.Process.run_status(cmd) ?? fail ProbeError { detail: "cannot run $program" }
+    let good = if done.status is .Code { code } { code.to_u64() <= allowed } else { false }
+    if done.timed_out || !good { fail ProbeError { detail: "$program failed" } }
+    done.stdout.clone()
+}
+
+pub fn read_mac_counters() -> MacCounters needs { std.sys.Process } fails { ProbeError } {
+    let keys = ["hw.memsize", "vm.pagesize", "kern.memorystatus_vm_pressure_level", "kern.memorystatus_level", "vm.swapusage", "vm.compressor.segment.total", "vm.compressor.segment.limit", "vm.compressor.swapper.swapfile_cnt"].to_vec()
+    parse_mac_counters(tool(SYSCTL, keys, 3)?)?
+}
+
+priv fn read_vm_stat() -> VmStat needs { std.sys.Process } fails { ProbeError } {
+    parse_vm_stat(tool(VM_STAT, [], 0)?)?
+}
+
+pub fn read_mac_memory() -> Memory needs { std.sys.Process } fails { ProbeError } {
+    let vm = read_vm_stat()?
+    mac_memory(vm, read_mac_counters()?)?
+}
+
+pub fn read_strain() -> Strain needs { std.sys.Process } fails { ProbeError } {
+    let c = read_mac_counters()?
+    strain_of(c, read_vm_stat()?.swapped_out * c.page_size)
+}
+
+pub fn parse_boot_session(text: str) -> str fails { ProbeError } {
+    let id = text.trim().lower()
+    if id.len() != 36 { fail bad("kern.bootsessionuuid") }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        if dash != (c == '-') || (!dash && !hex) { fail bad("kern.bootsessionuuid") }
+    }
+    id
+}
+
+/// macOS makes a new one at every start and keeps it until the next.
+pub fn read_boot_session() -> str needs { std.sys.Process } fails { ProbeError } {
+    parse_boot_session(tool(SYSCTL, ["-n", "kern.bootsessionuuid"].to_vec(), 0)?)?
+}
+
+pub fn mac_name() -> str needs { std.sys.Process } {
+    let text = tool(SYSCTL, ["kern.osproductversion", "hw.machine"].to_vec(), 0) ?? ""
+    let version = (row(text, "kern.osproductversion") ?? .None) ?? "unknown"
+    let machine = (row(text, "hw.machine") ?? .None) ?? "unknown"
+    "macOS $version ($machine)"
+}
+
+priv const VM_TEXT: str = r#"Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                    1000.
+Pages active:                                 40000.
+Pages inactive:                               30000.
+Pages speculative:                              500.
+Pages throttled:                                  0.
+Pages wired down:                             20000.
+Pages purgeable:                               2000.
+"Translation faults":                      99999999.
+Pages copy-on-write:                         500000.
+File-backed pages:                            10000.
+Anonymous pages:                              60500.
+Pages stored in compressor:                   50000.
+Pages occupied by compressor:                 15000.
+Swapins:                                         10.
+Swapouts:                                        20.
+"#
+
+priv const SYSCTL_TEXT: str = r#"hw.memsize: 17179869184
+vm.pagesize: 16384
+kern.memorystatus_vm_pressure_level: 1
+kern.memorystatus_level: 50
+vm.swapusage: total = 2048.00M  used = 724.25M  free = 1323.75M  (encrypted)
+vm.compressor.segment.total: 1000
+vm.compressor.segment.limit: 100000
+vm.compressor.swapper.swapfile_cnt: 2
+"#
+
+priv fn refuses_vm(text: str) -> bool {
+    try { let _ = parse_vm_stat(text)?; false } catch { ProbeError { .. } => true }
+}
+
+priv fn refuses_counters(text: str) -> bool {
+    try { let _ = parse_mac_counters(text)?; false } catch { ProbeError { .. } => true }
+}
+
+test "available memory of a Mac is the lowest of three estimates" {
+    let vm = parse_vm_stat(VM_TEXT)?
+    let c = parse_mac_counters(SYSCTL_TEXT)?
+    assert vm.page_size == .Some(16384) && vm.swapped_out == 20
+    assert vm.available == 1000 + 2000 + 10000
+    assert mac_memory(vm, c)?.available == 13000 * 16384
+    let cached = parse_vm_stat(VM_TEXT.replace("File-backed pages:                            10000.", "File-backed pages:                            90000."))?
+    assert cached.available == 1000 + 500 + 30000
+    let purgeable = parse_vm_stat(VM_TEXT.replace("Pages purgeable:                               2000.", "Pages purgeable:                              31000."))?
+    assert purgeable.available == 1000 + 500 + 31000
+    let tight = parse_mac_counters(SYSCTL_TEXT.replace("memorystatus_level: 50", "memorystatus_level: 1"))?
+    assert mac_memory(vm, tight)?.available == 171798691
+    let none = parse_mac_counters(SYSCTL_TEXT.replace("memorystatus_level: 50", "memorystatus_level: 0"))?
+    assert mac_memory(vm, none)?.available == 0
+}
+
+test "available memory of a Mac never exceeds what it has" {
+    let vm = VmStat { page_size: .None, available: 18446744073709551615, file_backed: 18446744073709551615, swapped_out: 0 }
+    let c = parse_mac_counters(SYSCTL_TEXT.replace("memorystatus_level: 50", "memorystatus_level: 100"))?
+    let m = mac_memory(vm, c)?
+    assert m.available == m.total && m.file_cache == m.total && m.total == 17179869184
+    assert m.swap_total == 2147483648 && m.swap_total - m.swap_free == 759431168
+}
+
+test "a vm_stat counter that is missing, repeated or malformed is an error" {
+    for name in ["Pages free", "Pages inactive", "Pages speculative", "Pages purgeable", "File-backed pages", "Swapouts"] {
+        assert refuses_vm(VM_TEXT.replace("$name:", "Other:"))
+        assert refuses_vm(VM_TEXT.replace("$name:", "$name: x"))
+        assert refuses_vm("$VM_TEXT$name: 5.\n")
+    }
+    assert refuses_vm("")
+    assert refuses_vm(VM_TEXT.replace("1000.", "-1."))
+    assert refuses_vm(VM_TEXT.replace("1000.", "99999999999999999999999."))
+    assert refuses_vm(VM_TEXT.replace("of 16384 bytes", "of many bytes"))
+}
+
+test "two page sizes that disagree are an error" {
+    let vm = parse_vm_stat(VM_TEXT.replace("16384", "4096"))?
+    let refused = try { let _ = mac_memory(vm, parse_mac_counters(SYSCTL_TEXT)?)?; false } catch { ProbeError { .. } => true }
+    assert refused
+}
+
+test "a sysctl figure that is missing, repeated or malformed is an error" {
+    for name in ["hw.memsize", "vm.pagesize", "kern.memorystatus_vm_pressure_level", "kern.memorystatus_level", "vm.swapusage"] {
+        assert refuses_counters(SYSCTL_TEXT.replace("$name:", "other:"))
+        assert refuses_counters("$SYSCTL_TEXT$name: 1\n")
+    }
+    assert refuses_counters("")
+    assert refuses_counters(SYSCTL_TEXT.replace("pressure_level: 1", "pressure_level: 3"))
+    assert refuses_counters(SYSCTL_TEXT.replace("memorystatus_level: 50", "memorystatus_level: 101"))
+    assert refuses_counters(SYSCTL_TEXT.replace("17179869184", "0"))
+    assert refuses_counters(SYSCTL_TEXT.replace("limit: 100000", "limit: 0"))
+    assert refuses_counters(SYSCTL_TEXT.replace("segment.total: 1000", "segment.total: soon"))
+    for swap in ["used = 724.25G", "used = 72425M", "used = M", "used : 724.25M"] {
+        assert refuses_counters(SYSCTL_TEXT.replace("used = 724.25M", swap))
+    }
+}
+
+test "a macOS without the compressor keys is still measured" {
+    let c = parse_mac_counters(SYSCTL_TEXT.replace("vm.compressor", "other"))?
+    assert c.segments is .None && c.segment_limit is .None && c.swap_files is .None
+    assert strain_of(c, 0).reason is .None
+}
+
+test "macOS refuses work under memory pressure" {
+    let calm = strain_of(parse_mac_counters(SYSCTL_TEXT)?, 7)
+    assert calm.reason is .None && calm.level == "normal" && calm.percent == .Some(50) && calm.swapped_out == 7
+    let warned = strain_of(parse_mac_counters(SYSCTL_TEXT.replace("pressure_level: 1", "pressure_level: 2"))?, 0)
+    assert warned.level == "warning" && warned.reason is .Some(_)
+    let critical = strain_of(parse_mac_counters(SYSCTL_TEXT.replace("pressure_level: 1", "pressure_level: 4"))?, 0)
+    assert critical.level == "critical" && critical.reason is .Some(_)
+    for pair in [("segment.total: 1000", "segment.total: 60000"), ("used = 724.25M", "used = 8192.00M"), ("swapfile_cnt: 2", "swapfile_cnt: 8")] {
+        let text = SYSCTL_TEXT.replace("total = 2048.00M", "total = 9216.00M")
+        assert strain_of(parse_mac_counters(text)?, 0).reason is .None
+        assert strain_of(parse_mac_counters(text.replace(pair.0, pair.1))?, 0).reason is .Some(_)
+    }
+}
+
+test "a boot session is a UUID in lower case" {
+    assert parse_boot_session("01234567-89AB-CDEF-0123-456789ABCDEF\n")? == "01234567-89ab-cdef-0123-456789abcdef"
+    for text in ["", "0", "01234567-89AB-CDEF-0123-456789ABCDEG", "0123456789ABCDEF0123456789ABCDEF0123"] {
+        let refused = try { let _ = parse_boot_session(text)?; false } catch { ProbeError { .. } => true }
+        assert refused
+    }
+}

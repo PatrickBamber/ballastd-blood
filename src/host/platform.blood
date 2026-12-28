@@ -1,0 +1,20 @@
+namespace ballast.host
+
+/// The systems this program can measure and run workloads on.
+@derive(Copy, Eq)
+pub enum Platform { Linux, Macos, Unsupported }
+
+/// Fixed when the program is built, so a branch for another system costs nothing at run time.
+pub fn platform() -> Platform {
+    if std.os.target() is .MacOs {
+        Platform.Macos
+    } else if std.os.target() is .Linux {
+        Platform.Linux
+    } else {
+        Platform.Unsupported
+    }
+}
+
+pub fn is_macos() -> bool {
+    platform() == Platform.Macos
+}

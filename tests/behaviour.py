@@ -10,14 +10,16 @@ import tempfile
 import textwrap
 import threading
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from harness import BLOOD, READ, TOKEN, Daemon, blake3, workload
+from host import LINUX, MACOS, SLEEP, SYSTEM_PYTHON, alive, boot_id, group_members, start_ticks
 
 KIND = sys.argv[1] if len(sys.argv) > 1 else "blood"
 PORT = 18121 if KIND == "blood" else 18181
-BOTH, OWN = [], []
+BOTH, OWN, ELSEWHERE = [], [], {}
 
 
 def both(test):
@@ -30,6 +32,23 @@ def own(test):
     return test
 
 
+def linux(why):
+    """Runs on Linux only: macOS lacks what the test is about."""
+    def mark(test):
+        if not LINUX:
+            ELSEWHERE[test.__name__] = f"Linux only: {why}"
+        return test
+    return mark
+
+
+def macos(why):
+    def mark(test):
+        if not MACOS:
+            ELSEWHERE[test.__name__] = f"macOS only: {why}"
+        return test
+    return mark
+
+
 def acquire(d, name, owner="a", **more):
     return d.call("POST", "/leases", {"workload": name, "owner": owner, **more}, fresh=True)
 
@@ -38,11 +57,22 @@ def reserve(d, size, owner="a", **more):
     return d.call("POST", "/reservations", {"size": size, "owner": owner, **more}, fresh=True)
 
 
+def queued(d, owner, tries=600):
+    """Waits until the daemon says that a request of `owner` is in its queue."""
+    for _ in range(tries):
+        if f"event=request.queued owner={owner} " in d.said():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"no request of {owner} was queued: {d.said()}")
+
+
 def pool(d):
     return d.call("GET", "/status", fresh=True)[1]["pools"][0]
 
 
 def pids_of(d):
+    if MACOS:
+        return group_members({x["pid"] for x in d.call("GET", "/leases", fresh=True)[1]})
     group = Path(f"/proc/{d.pid}/cgroup").read_text().strip().partition("::")[2]
     top = Path("/sys/fs/cgroup" + group).parent
     return {int(p) for f in top.glob("workloads/*/cgroup.procs") for p in f.read_text().split()}
@@ -152,7 +182,7 @@ def a_release_ends_the_process_and_its_group(port):
         running = pids_of(d)
         assert len(running) >= 2, running
         assert d.call("DELETE", f"/leases/{lease}", {"owner": "a"})[0] == 200
-        assert not [p for p in running if Path(f"/proc/{p}").exists()]
+        assert not [p for p in running if alive(p)]
 
 
 @both
@@ -164,7 +194,7 @@ def a_stubborn_process_is_killed_after_its_grace(port):
         began = time.monotonic()
         assert d.call("DELETE", f"/leases/{lease}", {"owner": "a"})[0] == 200
         assert 1.5 < time.monotonic() - began < 6
-        assert not [p for p in running if Path(f"/proc/{p}").exists()]
+        assert not [p for p in running if alive(p)]
 
 
 @both
@@ -178,19 +208,19 @@ def a_killed_daemon_adopts_what_still_runs(port):
         running = pids_of(d)
         os.kill(d.pid, signal.SIGKILL)
         time.sleep(0.2)
-        assert all(Path(f"/proc/{p}").exists() for p in running)
+        assert all(alive(p) for p in running)
         d.wait_ready()
         state = d.call("GET", "/status")[1]
         assert [x["lease_id"] for x in state["leases"]] == [kept], state["leases"]
         assert [x["reservation_id"] for x in state["reservations"]] == [held]
         assert pids_of(d) == running
         assert d.call("DELETE", f"/leases/{kept}", {"owner": "a"})[0] == 200
-        assert not [p for p in running if Path(f"/proc/{p}").exists()]
+        assert not [p for p in running if alive(p)]
 
 
 @both
 def a_workload_that_ends_loses_its_lease(port):
-    with roomy(port, workload("short", "64MiB", argv='["/usr/bin/sleep", "1"]')) as d:
+    with roomy(port, workload("short", "64MiB", argv=json.dumps([SLEEP, "1"]))) as d:
         assert acquire(d, "short")[0] == 201
         time.sleep(4)
         assert d.call("GET", "/leases")[1] == []
@@ -207,11 +237,9 @@ def a_program_that_does_not_exist_is_reported(port):
 
 @both
 def an_attributed_reservation_owes_only_what_is_unused(port):
-    code = "import time; b = bytearray(300 << 20); b[::4096] = b'x' * len(b[::4096]); print('ready', flush=True); time.sleep(600)"
-    with roomy(port) as d, subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE) as job:
+    with roomy(port) as d, eater(300) as job:
         try:
-            job.stdout.readline()
-            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            boot = boot_id()
             status, body = reserve(d, "1GiB", pid=job.pid, boot_id=boot)
             assert status == 201, body
             time.sleep(1.5)
@@ -250,28 +278,32 @@ def scopes_are_enforced_on_every_route(port):
 
 @own
 def the_queue_is_bounded_and_fair(port):
+    """The second request fits at any time but while the first is granted, so it is served early if it is not kept behind
+    the first, and 2 s after it if it is. The order in which the answers arrive then does not depend on the client."""
     with tight(port, api="queue_limit = 2\n") as d:
         held = reserve(d, "4GiB")[1]["reservation"]["reservation_id"]
         order = []
 
         def ask(name, size):
-            status, body = reserve(d, size, name, wait_s=8, ttl_s=0.5)
+            status, body = reserve(d, size, name, wait_s=30, ttl_s=2)
             order.append((name, status))
             return status, body
 
         with ThreadPoolExecutor(4) as pool_:
-            first = pool_.submit(ask, "first", "4GiB")
-            time.sleep(0.2)
+            first = pool_.submit(ask, "first", "5GiB")
+            queued(d, "first")
             second = pool_.submit(ask, "second", "1GiB")
-            time.sleep(0.2)
+            queued(d, "second")
             status, body = reserve(d, "1GiB", "third", wait_s=1)
             assert (status, body["error"]["code"]) == (503, "queue_full"), body
             status, body = reserve(d, "1GiB", "fourth")
             assert status == 409, (status, body)
             assert order == []
             d.call("DELETE", f"/reservations/{held}", {"owner": "a"})
-            assert first.result()[0] == 201 and second.result()[0] == 201
+            (status, one), (other, two) = first.result(), second.result()
+            assert (status, other) == (201, 201), (one, two)
             assert [name for name, _ in order] == ["first", "second"], order
+            assert one["reservation"]["expires_at_ns"] <= two["reservation"]["created_at_ns"], (one, two)
 
 
 @own
@@ -291,6 +323,7 @@ def a_client_that_leaves_gives_up_its_place(port):
 
 
 @own
+@linux("read from /proc; a_workload_starts_clean is the same check on macOS")
 def workloads_inherit_no_descriptors(port):
     with roomy(port) as d:
         acquire(d, "small")
@@ -374,8 +407,15 @@ def it_refuses_to_start_unsafely(port):
     finally:
         d.close()
 
+def filled(mib):
+    """Python code that fills memory. macOS compresses the idle pages of a process when memory is short, and they are then no
+    longer resident. So there it locks them, before it fills them: memory that shows as used is then locked already."""
+    lock = "import ctypes; assert ctypes.CDLL(None).mlock((ctypes.c_char * len(b)).from_buffer(b), ctypes.c_size_t(len(b))) == 0; " if MACOS else ""
+    return f"import time; b = bytearray({mib} << 20); {lock}b[::4096] = b'x' * len(b[::4096]); "
+
+
 def eater(mib):
-    code = f"import time; b = bytearray(b'x') * ({mib} << 20); print('ready', flush=True); time.sleep(120)"
+    code = f"{filled(mib)}print('ready', flush=True); time.sleep(120)"
     child = subprocess.Popen([sys.executable, "-I", "-c", code], stdout=subprocess.PIPE)
     child.stdout.readline()
     return child
@@ -405,9 +445,10 @@ def memory_is_never_attributed_twice(port):
             first = first["reservation"]["reservation_id"]
             for size in ("1GiB", "99GiB"):
                 refused_as_counted_twice(reserve(d, size, "b", pid=job.pid))
-            refused_as_counted_twice(reserve(d, "1GiB", "b", cgroup=group_of(job.pid)))
-            refused_as_counted_twice(reserve(d, "1GiB", "b", cgroup=os.path.dirname(group_of(job.pid))))
-            for path in (group_of(job.pid) + "/", "/", "/a//b", "/a/../b", "/a b"):
+            if LINUX:
+                refused_as_counted_twice(reserve(d, "1GiB", "b", cgroup=group_of(job.pid)))
+                refused_as_counted_twice(reserve(d, "1GiB", "b", cgroup=os.path.dirname(group_of(job.pid))))
+            for path in ((group_of(job.pid) if LINUX else "/a") + "/", "/", "/a//b", "/a/../b", "/a b"):
                 status, body = reserve(d, "1GiB", "b", cgroup=path)
                 assert (status, body["error"]["code"]) == (422, "validation_error"), (path, status, body)
             for target in ({"pid": 1}, {"pid": 4194303}, {"cgroup": "/no/such"}):
@@ -416,8 +457,9 @@ def memory_is_never_attributed_twice(port):
             assert acquire(d, "small")[0] == 201
             inside = max(pids_of(d))
             refused_as_counted_twice(reserve(d, "1GiB", "b", pid=inside))
-            refused_as_counted_twice(reserve(d, "1GiB", "b", cgroup=group_of(inside)))
-            refused_as_counted_twice(reserve(d, "1GiB", "b", cgroup=os.path.dirname(group_of(inside))))
+            if LINUX:
+                refused_as_counted_twice(reserve(d, "1GiB", "b", cgroup=group_of(inside)))
+                refused_as_counted_twice(reserve(d, "1GiB", "b", cgroup=os.path.dirname(group_of(inside))))
             second = reserve(d, "1GiB", "b")[1]["reservation"]["reservation_id"]
 
             def attribute(rid, owner, **target):
@@ -449,7 +491,7 @@ def groups(port, *names):
     units, children = [f"bbtest-{name}-{port}.scope" for name in names], []
     try:
         for unit in units:
-            children.append(subprocess.Popen(["systemd-run", "--quiet", "--user", "--scope", "--collect", f"--unit={unit}", "/usr/bin/sleep", "60"]))
+            children.append(subprocess.Popen(["systemd-run", "--quiet", "--user", "--scope", "--collect", f"--unit={unit}", SLEEP, "60"]))
         for unit, child in zip(units, children):
             for _ in range(100):
                 if unit in group_of(child.pid):
@@ -485,6 +527,7 @@ def in_full(d, *rids):
 
 
 @both
+@linux("a process moves to another cgroup")
 def targets_that_come_to_overlap_are_held_in_full(port):
     outside = eater(200)
     try:
@@ -511,12 +554,13 @@ def rewrite(d, pids, later=0):
     with path.open("a") as journal:
         for rid, pid in pids.items():
             kept = [r for r in records if r["t"] == "hold" and f"rsv-{r['id']:012x}" == rid][-1]
-            ticks = int(Path(f"/proc/{pid}/stat").read_text().rpartition(") ")[2].split()[19]) + later
+            ticks = start_ticks(pid) + later
             text = json.dumps({**kept, "pid": pid, "ticks": ticks}, separators=(",", ":"))
             journal.write(f"{blake3(text.encode())[:8].hex()} {text}\n")
 
 
 @both
+@linux("a cgroup is the target")
 def two_groups_are_both_measured(port):
     with groups(port, "a", "b") as (a, b), roomy(port) as d:
         first, second = granted(reserve(d, "1GiB", "a", cgroup=a)), granted(reserve(d, "1GiB", "b", cgroup=b))
@@ -552,6 +596,7 @@ THREADS = """
 
 
 @own
+@linux("threads have pids of their own")
 def a_thread_id_names_its_process(port):
     with script(THREADS) as (job, tids), roomy(port) as d:
         tids = [int(t) for t in tids]
@@ -576,6 +621,7 @@ def a_thread_id_names_its_process(port):
 
 
 @own
+@linux("threads have pids of their own")
 def a_journal_that_names_threads_is_not_believed(port):
     with script(THREADS) as (job, tids), roomy(port) as d:
         rids = [granted(reserve(d, "1GiB", owner)) for owner in "abc"]
@@ -601,6 +647,7 @@ TWIN = """
 
 
 @own
+@linux("clone and the proportional share of a page")
 def processes_that_share_their_memory_are_one_target(port):
     fork = """
         import os, time
@@ -632,6 +679,7 @@ def processes_that_share_their_memory_are_one_target(port):
 
 
 @own
+@linux("threads have pids of their own")
 def a_process_whose_leader_has_ended_is_no_target(port):
     code = """
         import ctypes, platform, threading, time
@@ -663,6 +711,7 @@ MOVER = """
 
 
 @own
+@linux("a cgroup is the target")
 def a_group_and_a_process_that_left_it_are_not_both_measured(port):
     with groups(port, "a", "b") as (a, b), script(MOVER) as (job, (kept,)):
         try:
@@ -693,6 +742,7 @@ def a_group_and_a_process_that_left_it_are_not_both_measured(port):
 
 
 @own
+@linux("a process moves to another cgroup")
 def a_process_that_left_a_workload_is_not_credited_for_its_memory(port):
     with groups(port, "b") as (b,), script(MOVER) as (job, (kept,)):
         try:
@@ -738,6 +788,7 @@ def measures_beside(d, pid):
 
 
 @own
+@linux("a process name can be bytes that are not text")
 def a_workload_process_with_a_name_that_is_not_text(port):
     code = f"""
         import sys, time
@@ -758,8 +809,9 @@ def a_workload_process_with_a_name_that_is_not_text(port):
 
 
 @own
+@linux("a process name can be bytes that are not text")
 def a_workload_that_names_itself_so_that_it_is_not_text(port):
-    argv = json.dumps(["/usr/bin/python3", "-I", "-c", RENAME + "; import time; time.sleep(120)"])
+    argv = json.dumps([SYSTEM_PYTHON, "-I", "-c", RENAME + "; import time; time.sleep(120)"])
     job = eater(300)
     try:
         with roomy(port, workload("odd", "1GiB", argv=argv)) as d:
@@ -782,6 +834,7 @@ def a_workload_that_names_itself_so_that_it_is_not_text(port):
 
 
 @own
+@linux("a process name can be bytes that are not text")
 def a_reserved_process_that_takes_a_name_that_is_not_text(port):
     code = f"""
         import sys, time
@@ -848,6 +901,7 @@ def shown(d):
 
 
 @own
+@linux("a process moves to another cgroup")
 def a_child_forked_in_a_workload_that_leaves_is_not_counted_twice(port):
     for count in (1, 4):
         kids = []
@@ -870,6 +924,7 @@ def a_child_forked_in_a_workload_that_leaves_is_not_counted_twice(port):
 
 
 @own
+@linux("a process moves to another cgroup")
 def members_that_share_or_brought_their_memory_hide_nothing(port):
     shares = FORKER.replace("{count}", "3")
     for forks in (False, True):
@@ -913,7 +968,7 @@ def a_process_unrelated_to_a_small_workload_keeps_its_credit(port):
 
 @both
 def a_capacity_below_the_physical_memory(port):
-    argv = json.dumps(["/usr/bin/python3", "-I", "-c", "import time; b = bytearray(b'x') * (300 << 20); time.sleep(600)"])
+    argv = json.dumps([SYSTEM_PYTHON, "-I", "-c", filled(300) + "time.sleep(600)"])
     job = eater(100)
     try:
         with Daemon(KIND, port, [workload("fat", "512MiB", argv=argv)], capacity=8 << 30, floor=1 << 30) as d:
@@ -930,7 +985,7 @@ def a_capacity_below_the_physical_memory(port):
             status, body = reserve(d, "1GiB", "c", pid=job.pid)
             assert status == 201, body
             time.sleep(1.2)
-            assert held(d)[body["reservation"]["reservation_id"]]["debt_bytes"] == 1 << 30, held(d)
+            assert held(d)[body["reservation"]["reservation_id"]]["debt_bytes"] == 1 << 30, (d.call("GET", "/status")[1]["workloads"], held(d))
             assert d.call("GET", "/ready", fresh=True)[0] == 200
     finally:
         job.kill()
@@ -1056,7 +1111,7 @@ def ending(d, lease, tries=100):
 
 
 ENDS = {
-    "clean": (["/usr/bin/sleep", "0.4"], ("completed", 0, None)),
+    "clean": ([SLEEP, "0.4"], ("completed", 0, None)),
     "broken": (["/bin/sh", "-c", "sleep 0.4; exit 7"], ("failed", 7, None)),
     "killed": (["/bin/sh", "-c", "sleep 0.4; kill -KILL $$"], ("failed", None, 9)),
     "termed": (["/bin/sh", "-c", "sleep 0.4; kill -TERM $$"], ("failed", None, 15)),
@@ -1151,7 +1206,7 @@ def an_exit_the_daemon_has_not_noticed_yet_is_no_stop(port):
 
 @own
 def an_adopted_workload_that_exits_is_not_called_a_success(port):
-    d = roomy(port, launches("later", "/usr/bin/sleep", "3"))
+    d = roomy(port, launches("later", SLEEP, "3"))
     d.kill_mode = "process"
     d.properties = ["-p", "Restart=always", "-p", "RestartSec=0.2"]
     with d:
@@ -1166,7 +1221,23 @@ def an_adopted_workload_that_exits_is_not_called_a_success(port):
         assert (status, seen["already_exited"], seen["exit_code"]) == (200, True, None), seen
 
 
+def term_directly(d):
+    whole = pids_of(d) if getattr(d, "kill_mode", "") == "control-group" else ()
+    started = max(i for i, x in enumerate((d.home / "log").read_text().splitlines()) if "event=daemon.start" in x)
+    began = time.monotonic()
+    os.kill(d.pid, signal.SIGTERM)
+    for pid in whole:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGTERM)
+    code = d.process.wait(20)
+    took = time.monotonic() - began
+    lines = (d.home / "log").read_text().splitlines()[started:]
+    return lines, ["exited" if code >= 0 else "killed", str(abs(code))], took
+
+
 def term(d):
+    if not LINUX:
+        return term_directly(d)
     pid = d.pid
     began = time.monotonic()
     subprocess.run(["systemctl", "--user", "stop", d.unit], check=True)
@@ -1198,7 +1269,7 @@ def stops_cleanly(port, mode):
         lines, left, took = term(d)
         assert left == ["exited", "0"] and "event=daemon.stop" in lines[-1], (left, lines)
         assert took < 8, took
-        assert not [p for p in running if Path(f"/proc/{p}").exists()]
+        assert not [p for p in running if alive(p)]
         for lease in leases:
             assert sum("event=workload.released" in x and lease in x for x in lines) == 1, (lease, lines)
         d.start()
@@ -1227,12 +1298,13 @@ def a_sigterm_after_a_recovery_is_logged(port):
         acquire(d, "small")
         os.kill(d.pid, signal.SIGKILL)
         time.sleep(0.5)
-        subprocess.run(["systemctl", "--user", "reset-failed", d.unit], capture_output=True)
+        if LINUX:
+            subprocess.run(["systemctl", "--user", "reset-failed", d.unit], capture_output=True)
         d.start()
         assert len(d.call("GET", "/status")[1]["recovery"]) == 1
         acquire(d, "small")
         time.sleep(0.7)
-        for task in Path(f"/proc/{d.pid}/task").iterdir():
+        for task in Path(f"/proc/{d.pid}/task").iterdir() if LINUX else ():
             held = next(x for x in (task / "status").read_text().splitlines() if x.startswith("SigBlk"))
             assert int(held.split()[1], 16) >> signal.SIGTERM - 1 & 1, (task.name, held)
         lines, left, _ = term(d)
@@ -1243,7 +1315,7 @@ def a_sigterm_after_a_recovery_is_logged(port):
 
 @own
 def nobody_is_evicted_for_memory_that_an_exit_frees(port):
-    low, high, new = (workload(name, "1200MiB", argv=json.dumps(argv)) for name, argv in (("low", ENDS["clean"][0]), ("high", ["/usr/bin/sleep", "600"]), ("new", ["/usr/bin/sleep", "600"])))
+    low, high, new = (workload(name, "1200MiB", argv=json.dumps(argv)) for name, argv in (("low", ENDS["clean"][0]), ("high", [SLEEP, "600"]), ("new", [SLEEP, "600"])))
     d = roomy(port, low, high, new, "[policies.low]\npriority = -1\n", capacity=3 << 30, floor=256 << 20)
     d.config.write_text(d.config.read_text().replace("sweep_interval_s = 0.5", "sweep_interval_s = 30.0"))
     with d:
@@ -1264,6 +1336,7 @@ def nobody_is_evicted_for_memory_that_an_exit_frees(port):
 
 
 @own
+@linux("a scope keeps memory after its last process")
 def an_exit_that_frees_too_little_or_too_late_does_not_stop_an_eviction(port):
     kept = Path(f"/dev/shm/bbtest-{port}")
     pins = ["/bin/sh", "-c", f"head -c 20000000 /dev/zero > {kept}; sleep 0.4"]
@@ -1287,7 +1360,7 @@ def an_exit_that_frees_too_little_or_too_late_does_not_stop_an_eviction(port):
 
 
 @contextlib.contextmanager
-def an_exit_beside(port, held, victims, *more, admission=8.0, victim=("/usr/bin/sleep", "600"), grace=2.0):
+def an_exit_beside(port, held, victims, *more, admission=8.0, victim=(SLEEP, "600"), grace=2.0):
     kept = Path(f"/dev/shm/bbtest-{port}")
     pins = launches("gone", "/bin/sh", "-c", f"head -c 20000000 /dev/zero > {kept}; sleep 0.4").replace("64MiB", "600MiB")
     specs = [pins, workload("next", "1200MiB"), *more]
@@ -1309,6 +1382,7 @@ def an_exit_beside(port, held, victims, *more, admission=8.0, victim=("/usr/bin/
 
 
 @own
+@linux("a scope keeps memory after its last process")
 def an_exit_that_never_frees_its_memory_is_made_up_for(port):
     with an_exit_beside(port, "600MiB", ["one", "two"]) as (d, wids, _):
         began = time.monotonic()
@@ -1318,6 +1392,7 @@ def an_exit_that_never_frees_its_memory_is_made_up_for(port):
 
 
 @own
+@linux("a scope keeps memory after its last process")
 def nobody_is_evicted_in_vain_on_the_strength_of_an_exit(port):
     with an_exit_beside(port, "1400MiB", ["one"]) as (d, wids, _):
         status, seen = reserve(d, "1200MiB")
@@ -1326,6 +1401,7 @@ def nobody_is_evicted_in_vain_on_the_strength_of_an_exit(port):
 
 
 @own
+@linux("a scope keeps memory after its last process")
 def a_request_that_waited_for_an_exit_may_still_evict(port):
     with an_exit_beside(port, "1400MiB", ["one"]) as (d, wids, kept), ThreadPoolExecutor(1) as runner:
         waiting = runner.submit(reserve, d, "1200MiB")
@@ -1339,6 +1415,7 @@ def a_request_that_waited_for_an_exit_may_still_evict(port):
 
 
 @own
+@linux("a scope keeps memory after its last process")
 def an_unapproved_victim_saves_the_approved_one(port):
     with an_exit_beside(port, "600MiB", ["one", "two"]) as (d, wids, _):
         planned = d.call("POST", "/plan", {"workload": "next"})[1]
@@ -1349,6 +1426,7 @@ def an_unapproved_victim_saves_the_approved_one(port):
 
 
 @own
+@linux("a scope keeps memory after its last process")
 def a_request_is_not_refused_for_its_own_eviction(port):
     big = launches("fat", sys.executable, "-c", "import time; time.sleep(0.3); b = bytearray(350 << 20); b[::4096] = b'x' * len(b[::4096]); time.sleep(600)").replace("64MiB", "100MiB")
     with an_exit_beside(port, "400MiB", ["own", "two"], big, "[policies.fat]\npriority = 5\nevictable = false\n") as (d, wids, _):
@@ -1359,6 +1437,7 @@ def a_request_is_not_refused_for_its_own_eviction(port):
 
 
 @own
+@linux("a scope keeps memory after its last process")
 def what_an_exit_frees_is_not_called_evictable(port):
     with an_exit_beside(port, "2000MiB", []) as (d, _, _):
         status, seen = d.call("POST", "/plan", {"workload": "next"})
@@ -1366,16 +1445,45 @@ def what_an_exit_frees_is_not_called_evictable(port):
         assert "evictable 0, already being freed 629145600" in seen["summary"], seen["summary"]
 
 
+def victim_and_two_waits(port):
+    return roomy(port, workload("victim", "2000MiB"), "[policies.victim]\npriority = -1\n", capacity=3 << 30, daemon="admission_timeout_s = 60.0\n")
+
+
+def refused_without_eviction(d, lease, status, seen):
+    assert (status, seen.get("error", {}).get("code")) == (409, "insufficient_memory"), (status, seen)
+    assert [x["lease_id"] for x in d.call("GET", "/leases")[1]] == [lease]
+
+
 @own
 def nobody_is_evicted_after_the_wait_is_over(port):
-    with roomy(port, workload("victim", "2000MiB"), "[policies.victim]\npriority = -1\n", capacity=3 << 30, daemon="admission_timeout_s = 10.0\n") as d, ThreadPoolExecutor(1) as runner:
+    with victim_and_two_waits(port) as d, ThreadPoolExecutor(1) as runner:
         lease = acquire(d, "victim")[1]["lease"]["lease_id"]
-        first = runner.submit(reserve, d, "1500MiB", "b", wait_s=0.4, evict=False)
-        time.sleep(0.03)
-        status, seen = reserve(d, "1500MiB", "c", wait_s=0.3)
-        assert first.result()[0] == 409
-        assert (status, seen.get("error", {}).get("code")) == (409, "insufficient_memory"), (status, seen)
-        assert [x["lease_id"] for x in d.call("GET", "/leases")[1]] == [lease]
+        first = runner.submit(reserve, d, "1500MiB", "b", wait_s=4, evict=False)
+        queued(d, "b")
+        status, seen = reserve(d, "1500MiB", "c", wait_s=0.5)
+        assert not first.done()
+        refused_without_eviction(d, lease, status, seen)
+        refused_without_eviction(d, lease, *first.result())
+
+
+@own
+def a_late_look_evicts_nobody(port):
+    """The daemon is stopped until both waits are over, so one look finds the first request gone and the second too late."""
+    with victim_and_two_waits(port) as d, ThreadPoolExecutor(2) as runner:
+        lease = acquire(d, "victim")[1]["lease"]["lease_id"]
+        began = time.monotonic()
+        first = runner.submit(reserve, d, "1500MiB", "b", wait_s=4, evict=False)
+        queued(d, "b")
+        second = runner.submit(reserve, d, "1500MiB", "c", wait_s=4)
+        queued(d, "c")
+        os.kill(d.pid, signal.SIGSTOP)
+        try:
+            assert time.monotonic() - began < 4, "the machine was too slow to stop the daemon in time"
+            time.sleep(4.2)
+        finally:
+            os.kill(d.pid, signal.SIGCONT)
+        refused_without_eviction(d, lease, *first.result())
+        refused_without_eviction(d, lease, *second.result())
 
 
 @own
@@ -1396,17 +1504,29 @@ def a_shutdown_logs_an_exit_as_an_exit(port):
 
 @own
 def an_expired_wait_is_not_revived_by_an_exit(port):
-    gone = launches("gone", "/usr/bin/sleep", "0.4").replace("64MiB", "600MiB")
-    with roomy(port, gone, workload("victim", "800MiB"), "[policies.gone]\nevictable = false\n", capacity=3 << 30, floor=256 << 20, daemon="admission_timeout_s = 4.0\n") as d:
+    """The workload ends while the daemon is stopped and the wait is over, so that the daemon finds both at once."""
+    gone = workload("gone", "600MiB")
+    with roomy(port, gone, workload("victim", "800MiB"), "[policies.gone]\nevictable = false\n", capacity=3 << 30, floor=256 << 20, daemon="admission_timeout_s = 60.0\n") as d, ThreadPoolExecutor(1) as runner:
         assert reserve(d, "1400MiB")[0] == 201
         victim = acquire(d, "victim")[1]["lease"]["lease_id"]
-        assert acquire(d, "gone")[0] == 201
-        status, seen = reserve(d, "1200MiB", "b", wait_s=0.32)
+        ends = acquire(d, "gone")[1]["lease"]["pid"]
+        began = time.monotonic()
+        waiting = runner.submit(reserve, d, "1200MiB", "b", wait_s=3)
+        queued(d, "b")
+        os.kill(d.pid, signal.SIGSTOP)
+        try:
+            assert time.monotonic() - began < 3, "the machine was too slow to stop the daemon in time"
+            time.sleep(3.2)
+            os.kill(ends, signal.SIGKILL)
+        finally:
+            os.kill(d.pid, signal.SIGCONT)
+        status, seen = waiting.result()
         assert (status, seen.get("error", {}).get("code")) == (409, "insufficient_memory"), (status, seen)
         assert (victim, "running") in [(x["lease_id"], x["state"]) for x in d.call("GET", "/leases")[1]]
 
 
 @own
+@linux("a scope keeps memory after its last process")
 def a_wait_in_the_queue_is_over_when_it_says(port):
     with an_exit_beside(port, "8MiB", ["one", "two"]) as (d, wids, _), ThreadPoolExecutor(1) as runner:
         first = runner.submit(reserve, d, "1200MiB", "b")
@@ -1421,6 +1541,7 @@ def a_wait_in_the_queue_is_over_when_it_says(port):
 
 
 @own
+@linux("a scope keeps memory after its last process")
 def waiting_for_an_exit_leaves_time_to_stop_the_victims(port):
     deaf = ("/bin/sh", "-c", 'trap "" TERM; while :; do sleep 1; done')
     with an_exit_beside(port, "600MiB", ["one", "two"], admission=7.5, victim=deaf, grace=4.0) as (d, wids, _):
@@ -1429,6 +1550,7 @@ def waiting_for_an_exit_leaves_time_to_stop_the_victims(port):
 
 
 @own
+@linux("a scope keeps memory after its last process")
 def waiting_for_an_exit_leaves_time_for_either_choice(port):
     slow = workload("slow", "700MiB", argv=json.dumps(["/bin/sh", "-c", 'trap "" TERM; while :; do sleep 1; done'])).replace("stop_grace_s = 2.0", "stop_grace_s = 5.0")
     fast = workload("fast", "1300MiB").replace("stop_grace_s = 2.0", "stop_grace_s = 0.5")
@@ -1450,6 +1572,7 @@ def waiting_for_an_exit_leaves_time_for_either_choice(port):
 
 
 @own
+@linux("a scope keeps memory after its last process")
 def waiting_for_several_exits_leaves_time_for_any_choice(port):
     kept = [Path(f"/dev/shm/bbtest-{port}-{i}") for i in range(2)]
     specs = [launches(f"gone{i}", "/bin/sh", "-c", f"head -c 20000000 /dev/zero > {path}; sleep 0.4").replace("64MiB", "550MiB") for i, path in enumerate(kept)]
@@ -1473,22 +1596,27 @@ def waiting_for_several_exits_leaves_time_for_any_choice(port):
 
 @own
 def nothing_is_granted_after_the_wait_is_over(port):
+    """The daemon is stopped until the memory is free and the wait is over, so that it finds both at once."""
     with roomy(port, capacity=3 << 30) as d, ThreadPoolExecutor(1) as runner:
-        assert reserve(d, "1500MiB", ttl_s=0.6)[0] == 201
-        waiting = runner.submit(reserve, d, "1500MiB", "b", wait_s=0.3)
-        time.sleep(0.1)
-        pid = int(subprocess.run(["systemctl", "--user", "show", "-p", "MainPID", "--value", d.unit], capture_output=True, text=True, check=True).stdout)
-        os.kill(pid, signal.SIGSTOP)
-        time.sleep(0.7)
-        os.kill(pid, signal.SIGCONT)
+        began = time.monotonic()
+        assert reserve(d, "1500MiB", ttl_s=3)[0] == 201
+        waiting = runner.submit(reserve, d, "1500MiB", "b", wait_s=3)
+        queued(d, "b")
+        os.kill(d.pid, signal.SIGSTOP)
+        try:
+            assert time.monotonic() - began < 3, "the machine was too slow to stop the daemon in time"
+            time.sleep(3.2)
+        finally:
+            os.kill(d.pid, signal.SIGCONT)
         status, seen = waiting.result()
         assert (status, seen.get("error", {}).get("code")) == (409, "insufficient_memory"), (status, seen)
         assert d.call("GET", "/reservations")[1] == []
-        assert reserve(d, "1500MiB", ttl_s=0.1)[0] == 201
-        assert reserve(d, "1500MiB", "b", wait_s=0.2)[0] == 201
+        assert reserve(d, "1500MiB", ttl_s=0.5)[0] == 201
+        assert reserve(d, "1500MiB", "b", wait_s=10)[0] == 201
 
 
 @own
+@linux("a scope keeps memory after its last process")
 def a_forbidden_eviction_does_not_cut_the_wait_short(port):
     with an_exit_beside(port, "600MiB", ["one"], admission=4.0) as (d, wids, kept), ThreadPoolExecutor(1) as runner:
         waiting = runner.submit(acquire, d, "next", approved_victims=[])
@@ -1501,7 +1629,7 @@ def a_forbidden_eviction_does_not_cut_the_wait_short(port):
 
 @own
 def frequent_plans_do_not_hide_an_exit(port):
-    with roomy(port, launches("quick", "/usr/bin/sleep", "0.3")) as d:
+    with roomy(port, launches("quick", SLEEP, "0.3")) as d:
         wid = acquire(d, "quick")[1]["lease"]["workload_id"]
         for _ in range(25):
             assert d.call("POST", "/plan", {"workload": "small"}, token=READ, fresh=True)[0] == 200
@@ -1510,6 +1638,7 @@ def frequent_plans_do_not_hide_an_exit(port):
 
 
 @own
+@linux("a scope keeps memory after its last process")
 def a_short_admission_timeout_still_evicts(port):
     with an_exit_beside(port, "600MiB", ["one", "two"], admission=0.2) as (d, wids, _):
         status, seen = reserve(d, "1200MiB")
@@ -1518,6 +1647,7 @@ def a_short_admission_timeout_still_evicts(port):
 
 
 @own
+@linux("a scope keeps memory after its last process")
 def a_release_does_not_wait_for_the_memory_of_an_exit(port):
     with an_exit_beside(port, "8MiB", []) as (d, _, kept):
         lease, owed = d.call("GET", "/leases")[1][0]["lease_id"], pool(d)["debt_bytes"]
@@ -1537,7 +1667,7 @@ def a_release_does_not_wait_for_the_memory_of_an_exit(port):
 
 @own
 def a_dry_run_changes_nothing(port):
-    d = roomy(port, launches("quick", "/usr/bin/sleep", "0.3").replace("64MiB", "1200MiB"), capacity=3 << 30)
+    d = roomy(port, launches("quick", SLEEP, "0.3").replace("64MiB", "1200MiB"), capacity=3 << 30)
     d.config.write_text(d.config.read_text().replace("sweep_interval_s = 0.5", "sweep_interval_s = 30.0"))
     with d:
         lease = acquire(d, "quick")[1]["lease"]["lease_id"]
@@ -1603,7 +1733,7 @@ def other_endings_have_no_exit_code(port):
 
 @own
 def old_endings_are_forgotten(port):
-    with roomy(port, launches("quick", "/usr/bin/sleep", "0.1")) as d:
+    with roomy(port, launches("quick", SLEEP, "0.1")) as d:
         leases = [acquire(d, "quick")[1]["lease"]["lease_id"]]
         ending(d, leases[0])
         leases += [acquire(d, "quick")[1]["lease"]["lease_id"] for _ in range(256)]
@@ -1616,6 +1746,7 @@ def old_endings_are_forgotten(port):
 
 
 @own
+@linux("macOS keeps it on purpose; see a_wrapper_that_ended_still_holds_its_group")
 def a_first_process_that_ended_is_no_zombie(port):
     with roomy(port, launches("wrapper", "/bin/sh", "-c", "sleep 600 & sleep 0.4")) as d:
         pid = acquire(d, "wrapper")[1]["lease"]["pid"]
@@ -1644,7 +1775,7 @@ def a_shutdown_answers_who_waits_and_keeps_reservations(port):
                 status, body = waiting.result()
                 assert (status, body["error"]["code"]) == (503, "shutting_down"), body
             for _ in range(100):
-                if not Path(f"/proc/{d.pid}").exists():
+                if not alive(d.pid):
                     break
                 time.sleep(0.05)
             d.stop()
@@ -1655,18 +1786,209 @@ def a_shutdown_answers_who_waits_and_keeps_reservations(port):
         d.close()
 
 
+FORKED = """
+    import os, time
+    b = bytearray(b'x') * (200 << 20)
+    child = os.fork()
+    if child: print(child, flush=True)
+    time.sleep(120)
+"""
+
+
+@own
+@macos("Linux has a proportional share of each page and measures both")
+def a_process_and_its_child_are_one_target(port):
+    with script(FORKED) as (job, (child,)), roomy(port) as d:
+        try:
+            rid = granted(reserve(d, "1GiB", pid=job.pid))
+            refused_as_counted_twice(reserve(d, "1GiB", "b", pid=int(child)))
+            time.sleep(1.2)
+            assert held(d)[rid]["usage_bytes"] > 190 << 20, held(d)
+            assert d.call("DELETE", f"/reservations/{rid}", {"owner": "a"}, fresh=True)[0] == 200
+            granted(reserve(d, "1GiB", pid=int(child)))
+            refused_as_counted_twice(reserve(d, "1GiB", "b", pid=job.pid))
+        finally:
+            os.kill(int(child), signal.SIGKILL)
+
+
+@own
+def a_workload_shares_no_memory_with_who_started_it(port):
+    """The daemon and its parents are ancestors of each workload, but `exec` gave the workload a memory of its own."""
+    with roomy(port) as d:
+        assert acquire(d, "small")[0] == 201
+        for number, pid in enumerate((d.pid, os.getpid())):
+            granted(reserve(d, "1GiB", f"o{number}", pid=pid))
+        time.sleep(1.2)
+        assert all(h["usage_bytes"] is not None for h in held(d).values()), held(d)
+        refused_as_counted_twice(reserve(d, "1GiB", "in", pid=max(pids_of(d))))
+
+
+@own
+@macos("Linux has a proportional share of each page and measures both")
+def a_forked_child_in_a_workload_is_one_target_with_its_parent_there(port):
+    code = f"{filled(50)}import os; os.fork(); time.sleep(600)"
+    with roomy(port, launches("forks", sys.executable, "-I", "-c", code)) as d:
+        assert acquire(d, "forks")[0] == 201
+        for _ in range(100):
+            inside = pids_of(d)
+            if len(inside) == 2:
+                break
+            time.sleep(0.05)
+        assert len(inside) == 2, inside
+        for pid in inside:
+            refused_as_counted_twice(reserve(d, "1GiB", "b", pid=pid))
+
+
+@own
+@macos("read from the cgroup of the helper on Linux")
+def the_helper_says_why_it_failed(port):
+    """The size of the environment moves the stack, where macOS looks for the number of the descriptor that the reason goes to."""
+    for size in range(0, 240, 8):
+        env = {**os.environ, "PADDING": "x" * size}
+        for args, why in ((["-", "--", "/no/such"], b"exec"), (["-", "--", "/no/such", "argument"], b"exec"), (["-"], b"usage")):
+            out = subprocess.run([BLOOD, "enter", *args], input=b"\1", capture_output=True, timeout=10, env=env)
+            assert (out.returncode, out.stdout) == (127, why), (size, args, out)
+
+
+@own
+@macos("Linux has cgroups")
+def a_cgroup_is_no_target_without_cgroups(port):
+    with roomy(port) as d:
+        status, body = reserve(d, "1GiB", cgroup="/user.slice")
+        assert (status, body["error"]["code"]) == (422, "invalid_reservation") and "macOS has no cgroups" in body["error"]["message"], body
+        assert held(d) == {}
+
+
+@own
+@macos("read from /proc on Linux")
+def a_workload_starts_clean(port):
+    code = """
+        import fcntl, json, os, pathlib, signal, sys, time
+        def there(fd):
+            try: return fcntl.fcntl(fd, fcntl.F_GETFD) >= 0
+            except OSError: return False
+        fds = [fd for fd in range(256) if there(fd)]
+        null = os.stat("/dev/null").st_rdev
+        ignored = [int(n) for n in signal.valid_signals() if n not in (signal.SIGPIPE, signal.SIGXFSZ) and signal.getsignal(n) == signal.SIG_IGN]
+        seen = {"fds": fds, "null": all(os.fstat(fd).st_rdev == null for fd in (0, 1, 2)), "env": dict(os.environ), "blocked": [int(n) for n in signal.pthread_sigmask(signal.SIG_BLOCK, [])], "ignored": ignored, "leads": os.getpid() == os.getpgid(0) == os.getsid(0)}
+        path = pathlib.Path(sys.argv[1])
+        path.with_suffix(".new").write_text(json.dumps(seen))
+        path.with_suffix(".new").rename(path)
+        time.sleep(600)
+    """
+    d = roomy(port)
+    told = d.home / "told"
+    d.config.write_text(d.config.read_text() + launches("teller", sys.executable, "-I", "-c", textwrap.dedent(code), str(told)))
+    with d:
+        assert acquire(d, "teller")[0] == 201
+        for _ in range(100):
+            if told.exists():
+                break
+            time.sleep(0.05)
+        seen = json.loads(told.read_text())
+        assert seen["fds"] == [0, 1, 2] and seen["null"] and seen["leads"], seen
+        assert seen["blocked"] == [] and seen["ignored"] == [], seen
+        assert not any("TOKEN" in name or "BALLAST" in name for name in seen["env"]) and TOKEN not in str(seen["env"]), seen
+
+
+@own
+@macos("on Linux the first process is reaped at once")
+def a_wrapper_that_ended_still_holds_its_group(port):
+    with roomy(port, launches("wrapper", "/bin/sh", "-c", "sleep 600 & sleep 0.4")) as d:
+        lease = acquire(d, "wrapper")[1]["lease"]
+        time.sleep(1.5)
+        inside = pids_of(d)
+        assert len(inside) == 1 and lease["pid"] not in inside and len(d.call("GET", "/leases")[1]) == 1, inside
+        assert d.call("DELETE", f"/leases/{lease['lease_id']}", {"owner": "a"})[0] == 200
+        assert not any(alive(p) for p in inside)
+        left = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(lease["pid"])], capture_output=True, text=True).stdout
+        assert left.strip() == "", left
+
+
+@own
+@macos("Linux names the cgroup before anything starts in it")
+def a_helper_whose_daemon_is_gone_starts_nothing(port):
+    with tempfile.TemporaryDirectory() as home:
+        for said, runs in ((b"", False), (b"\1", True)):
+            made = Path(home) / "made"
+            out = subprocess.run([BLOOD, "enter", "-", "--", "/usr/bin/touch", str(made)], input=said, capture_output=True, timeout=10)
+            assert (out.returncode == 0, made.exists()) == (runs, runs), (said, out)
+
+
+@own
+@macos("Linux finds what still runs in the cgroup")
+def an_adopted_group_outlives_its_first_process(port):
+    d = roomy(port, launches("wrapper", "/bin/sh", "-c", "sleep 600 & sleep 2"))
+    d.properties = ["-p", "Restart=always"]
+    with d:
+        lease = acquire(d, "wrapper")[1]["lease"]["lease_id"]
+        d.crash()
+        d.wait_ready()
+        assert [x["lease_id"] for x in d.call("GET", "/leases")[1]] == [lease]
+        time.sleep(3)
+        inside = pids_of(d)
+        assert len(inside) == 1 and [x["state"] for x in d.call("GET", "/leases")[1]] == ["running"], inside
+        assert d.call("DELETE", f"/leases/{lease}", {"owner": "a"})[0] == 200
+        assert not any(alive(p) for p in inside)
+
+
+@own
+@macos("the journal names a cgroup on Linux")
+def a_group_id_that_was_used_again_is_left_alone(port):
+    d = roomy(port)
+    other = subprocess.Popen([SLEEP, "60"], start_new_session=True)
+    try:
+        d.start()
+        lease = acquire(d, "small")[1]["lease"]["lease_id"]
+        inside = pids_of(d)
+        d.crash()
+        path = d.home / "state" / "journal"
+        for kind in ("proc", "run"):
+            records = [json.loads(line[17:]) for line in path.read_text().splitlines()]
+            old = [r for r in records if r["t"] == kind][-1]
+            text = json.dumps({**old, "pid": other.pid, "ticks": start_ticks(other.pid) - 1}, separators=(",", ":"))
+            with path.open("a") as journal:
+                journal.write(f"{blake3(text.encode())[:8].hex()} {text}\n")
+        d.start()
+        time.sleep(3)
+        assert d.call("GET", "/leases")[1] == [] and other.poll() is None, lease
+        for pid in inside:
+            os.kill(pid, signal.SIGKILL)
+    finally:
+        d.close()
+        other.kill()
+        other.wait()
+
+
+@own
+@macos("Linux reads PSI")
+def the_pressure_of_a_mac_is_shown_as_it_is(port):
+    with roomy(port) as d:
+        time.sleep(0.8)
+        state = d.call("GET", "/status")[1]
+        psi = state["psi"]
+        assert psi["enabled"] and psi["level"] in ("normal", "warning", "critical") and 0 <= psi["available_percent"] <= 100, psi
+        assert psi["some_avg10"] is None and psi["full_avg10"] is None and psi["errors"] == [], psi
+        assert state["host_os"].startswith("macOS ") and state["boot_id"] == boot_id(), state["host_os"]
+
+
 def attempt(item):
     number, test = item
     try:
         test(PORT + number)
         return True, f"ok    {test.__name__}"
     except (AssertionError, OSError, KeyError, SystemExit, subprocess.SubprocessError, http.client.HTTPException) as exc:
-        return False, f"FAIL  {test.__name__}: {type(exc).__name__} {str(exc)[:700]}"
+        lines = [f.lineno for f in traceback.extract_tb(exc.__traceback__) if f.filename == __file__]
+        return False, f"FAIL  {test.__name__}: line {lines[-1]}: {type(exc).__name__} {str(exc)[:1600]}"
 
 
 if __name__ == "__main__":
     names = sys.argv[2:]
-    tests = [t for t in BOTH + (OWN if KIND == "blood" else []) if not names or t.__name__ in names]
+    known = BOTH + (OWN if KIND == "blood" else [])
+    tests = [t for t in known if (not names or t.__name__ in names) and t.__name__ not in ELSEWHERE]
+    for t in known:
+        if (not names or t.__name__ in names) and t.__name__ in ELSEWHERE:
+            print(f"skip  {t.__name__}: {ELSEWHERE[t.__name__]}")
     with ThreadPoolExecutor(6) as runner:
         results = list(runner.map(attempt, enumerate(tests)))
     for _, line in results:
