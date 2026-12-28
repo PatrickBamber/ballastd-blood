@@ -19,23 +19,32 @@ fail=0
 
 labels=()
 patterns=()
-in_paths=()
-rule() { labels+=("$1"); patterns+=("$2"); in_paths+=("$3"); }
-rule "no personal email addresses" '@gmai[l]\.com' no
-rule "no personal paths" '/User[s]/[A-Za-z]|/hom[e]/[a-z]|[A-Za-z]:\\User[s]|[A-Za-z]:\\wor[k]' yes
-rule "no LAN or tailnet addresses" '(^|[^0-9.])(100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+|192\.16[8]\.[0-9]+\.[0-9]+|10\.[0-9]+\.[0-9]+\.[0-9]+|17[2]\.(1[6-9]|2[0-9]|3[01])\.[0-9]+\.[0-9]+)|fd7a:115c:a1e[0]:' no
-rule "no confidential organisation names" 'answer digita[l]|ai enablemen[t]|aie[l]' yes
-rule "no machine names" 'spark-4b2[4]|sover[e]ign|laptop-tq130ue[0]|macboo[k]' yes
-rule "no keys or tokens" 'gh[pousr]_[A-Za-z0-9]{20,}|github_pa[t]_[A-Za-z0-9_]{20,}|s[k]-[A-Za-z0-9]{20,}|s[k]-(ant|proj)-[A-Za-z0-9_-]{20,}|xo[x][a-z]-[A-Za-z0-9-]{10,}|AIz[a][0-9A-Za-z_-]{35}|AKI[A][0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KE[Y]' no
+rule() { labels+=("$1"); patterns+=("$2"); }
+rule "no personal email addresses" '@gmai[l]\.com'
+rule "no personal paths" '/User[s]/[A-Za-z]|/hom[e]/[a-z]|[A-Za-z]:\\User[s]|[A-Za-z]:\\wor[k]'
+rule "no LAN or tailnet addresses" '(^|[^0-9.])(100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+|192\.16[8]\.[0-9]+\.[0-9]+|10\.[0-9]+\.[0-9]+\.[0-9]+|17[2]\.(1[6-9]|2[0-9]|3[01])\.[0-9]+\.[0-9]+)|fd7a:115c:a1e[0]:'
+rule "no confidential organisation names" 'answer digita[l]|ai enablemen[t]|aie[l]'
+rule "no machine names" 'spark-4b2[4]|sover[e]ign|laptop-tq130ue[0]|macboo[k]'
+rule "no keys or tokens" 'gh[pousr]_[A-Za-z0-9]{20,}|github_pa[t]_[A-Za-z0-9_]{20,}|s[k]-[A-Za-z0-9]{20,}|s[k]-(ant|proj)-[A-Za-z0-9_-]{20,}|xo[x][a-z]-[A-Za-z0-9-]{10,}|AIz[a][0-9A-Za-z_-]{35}|AKI[A][0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KE[Y]'
 
 raw_data='\.(csv|tsv|jsonl|ndjson|parquet)$'
 email='[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
 noreply='22056888+PatrickBamber@users.noreply.github.com'
 merger='noreply@github.com'
 
-die() { echo "FAIL history not scanned: $*" >&2; exit 2; }
+if [ "$history" = 1 ]; then subject=history; else subject=tree; fi
+die() { echo "FAIL $subject not scanned: $*" >&2; exit 2; }
 
-found() { echo "FAIL $1: $2"; fail=1; }
+found() { echo "FAIL $1: $2"; fail=1; hit=1; }
+
+identities() {
+  local id author committer
+  git log --no-show-signature --format='%H %ae %ce' "$@" > "$tmp/idents" || die "git log failed"
+  while read -r id author committer; do
+    [ "$author" = "$noreply" ] || found "commit identity" "commit ${id:0:12} author"
+    [ "$committer" = "$noreply" ] || [ "$committer" = "$merger" ] || found "commit identity" "commit ${id:0:12} committer"
+  done < "$tmp/idents"
+}
 
 matches() {
   local rc=0
@@ -86,7 +95,9 @@ shown() {
     printf '/%s\n' "$1" | grep -q -a -i -E -e "${patterns[i]}" || rc=$?
     if [ "$rc" != 1 ]; then echo "(path withheld)"; return; fi
   done
-  printf '%s\n' "$1" | grep -q -a -E -e "$email" && { echo "(path withheld)"; return; }
+  rc=0
+  printf '%s\n' "$1" | grep -q -a -E -e "$email" || rc=$?
+  if [ "$rc" != 1 ]; then echo "(path withheld)"; return; fi
   printf '%s\n' "$1"
 }
 
@@ -98,7 +109,7 @@ text_findings() {
 }
 
 scan_history() {
-  local shallow refs commits i oid type path id author committer tagger label rc
+  local shallow refs commits i oid path id tagger label rc
   local revs=(--remotes=origin --tags HEAD)
 
   shallow=$(git rev-parse --is-shallow-repository) || die "git rev-parse failed"
@@ -109,9 +120,6 @@ scan_history() {
   fi
   refs=$(git for-each-ref --format='%(refname)' refs/remotes/origin/) || die "git for-each-ref failed"
   [ -n "$refs" ] || die "no refs under refs/remotes/origin/. Run 'git fetch --tags origin'"
-
-  tmp=$(mktemp -d) || die "mktemp failed"
-  trap 'rm -rf "$tmp"' EXIT
 
   git rev-list "${revs[@]}" > "$tmp/commits" || die "git rev-list failed"
   commits=$(awk 'END { print NR }' "$tmp/commits") || die "awk failed"
@@ -133,11 +141,7 @@ scan_history() {
     /^\001/ && length($0) == 41 { id = substr($0, 2); n = 0; next }
     { n++; print $0 > text; print "commit " id " " n > idx }' "$tmp/log" || die "awk failed"
 
-  git log --no-show-signature --format='%H %ae %ce' "${revs[@]}" > "$tmp/idents" || die "git log failed"
-  while read -r id author committer; do
-    [ "$author" = "$noreply" ] || found "commit identity" "commit ${id:0:12} author"
-    [ "$committer" = "$noreply" ] || [ "$committer" = "$merger" ] || found "commit identity" "commit ${id:0:12} committer"
-  done < "$tmp/idents"
+  identities "${revs[@]}"
 
   while read -r oid; do
     git cat-file tag "$oid" > "$tmp/tag" || die "git cat-file failed"
@@ -162,10 +166,8 @@ scan_history() {
     blob_findings "$label" "$tmp/raw"
     matches "${patterns[i]}" "$tmp/messages" "$tmp/message_index"
     text_findings "$label"
-    if [ "${in_paths[i]}" = yes ]; then
-      matches "${patterns[i]}" "$tmp/paths" "$tmp/path_index"
-      while read -r id path; do found "$label" "path name in commit $id $(shown "$path")"; done < "$tmp/where"
-    fi
+    matches "${patterns[i]}" "$tmp/paths" "$tmp/path_index"
+    while read -r id path; do found "$label" "path name in commit $id $(shown "$path")"; done < "$tmp/where"
   done
   matches "$raw_data" "$tmp/paths" "$tmp/path_index"
   while read -r id path; do found "raw benchmark data" "path name in commit $id $(shown "$path")"; done < "$tmp/where"
@@ -187,18 +189,46 @@ scan_history() {
   exit "$fail"
 }
 
+tmp=$(mktemp -d) || die "mktemp failed"
+trap 'rm -rf "$tmp"' EXIT
+
 if [ "$history" = 1 ]; then scan_history; fi
+
+place() {
+  local text oid
+  text=$(shown "$1")
+  if [ "$text" = "(path withheld)" ]; then
+    oid=$(git --literal-pathspecs ls-files -s -- "$1" | awk 'NR == 1 { print $2 }') || die "git ls-files failed"
+    text="$text index blob ${oid:0:12}"
+  fi
+  printf '%s\n' "$text"
+}
 
 for i in "${!patterns[@]}"; do
   label="${labels[i]}"
   pattern="${patterns[i]}"
-  out=$( { git grep -I -n -i -E "$pattern" -- . ; git grep -a -l -i -E "$pattern" -- . | while read -r f; do
-           git grep -I -q -e "" -- "$f" 2>/dev/null || echo "binary file: $f"; done; } )
-  if [ -n "$out" ]; then echo "FAIL $label"; echo "$out"; fail=1; else echo "PASS $label"; fi
+  hit=0
+  rc=0
+  git grep --no-color -a -l -z -i -E -e "$pattern" -- . > "$tmp/files" || rc=$?
+  [ "$rc" -le 1 ] || die "git grep failed"
+  while IFS= read -r -d '' path; do
+    git --literal-pathspecs grep --no-color -a -n -h -i -E -e "$pattern" -- "$path" > "$tmp/raw" || die "git grep failed"
+    LC_ALL=C cut -d: -f1 "$tmp/raw" > "$tmp/numbers" || die "cut failed"
+    where=$(place "$path") || die "cannot locate a finding"
+    while read -r line; do found "$label" "$where line $line"; done < "$tmp/numbers"
+  done < "$tmp/files"
+  [ "$hit" = 1 ] || echo "PASS $label"
 done
 
-raw=$(git ls-files | grep -i -E "$raw_data" || true)
-if [ -n "$raw" ]; then echo "FAIL raw benchmark data tracked"; echo "$raw"; fail=1; else echo "PASS no raw benchmark data"; fi
+hit=0
+git ls-files -z > "$tmp/files" || die "git ls-files failed"
+while IFS= read -r -d '' path; do
+  rc=0
+  printf '%s\n' "$path" | grep -q -a -i -E -e "$raw_data" || rc=$?
+  [ "$rc" -le 1 ] || die "grep failed"
+  [ "$rc" = 1 ] || found "raw benchmark data tracked" "$(place "$path")"
+done < "$tmp/files"
+[ "$hit" = 1 ] || echo "PASS no raw benchmark data"
 
 for f in LICENSE NOTICE CONTRIBUTING.md; do
   if [ -f "$f" ]; then echo "PASS present $f"; else echo "FAIL missing $f"; fail=1; fi
@@ -207,6 +237,7 @@ if grep -q "Apache License" LICENSE && grep -q "Version 2.0, January 2004" LICEN
 if grep -qi "was MI[T]\|previously MI[T]" LICENSE NOTICE; then echo "FAIL licence history note"; fail=1; else echo "PASS no licence history note"; fi
 if grep -qi "by invitation" CONTRIBUTING.md 2>/dev/null; then echo "PASS CONTRIBUTING: pull requests by invitation"; else echo "FAIL CONTRIBUTING lacks the invitation rule"; fail=1; fi
 
-bad=$( { git log --all --format='%ae' | grep -v -x -F "$noreply"; git log --all --format='%ce' | grep -v -x -F -e "$noreply" -e "$merger"; } | sort -u)
-if [ -n "$bad" ]; then echo "FAIL commit identity"; echo "$bad"; fail=1; else echo "PASS commit author and committer use the GitHub noreply address"; fi
+hit=0
+identities --all
+[ "$hit" = 1 ] || echo "PASS commit author and committer use the GitHub noreply address"
 exit $fail
