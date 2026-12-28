@@ -22,17 +22,18 @@ jobs:
     name: Repository hygiene
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - run: bash scripts/hygiene.sh
+      - run: bash scripts/docs-check.sh
 
   blood:
     name: Blood check, tests, build and proofs
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Clang
         run: |
@@ -73,6 +74,9 @@ jobs:
           ./build/ballastd-blood --version
           sha256sum build/ballastd-blood
 
+      - name: Install, upgrade and uninstall smoke
+        run: bash scripts/install-smoke.sh build/ballastd-blood
+
       - name: Model checking
         run: |
           sh spec/run.sh | tee spec.log
@@ -87,17 +91,16 @@ jobs:
           python3 spec/mutants.py | tee mutants.log
           grep -q '^59 of 59 mutants caught$' mutants.log
 
-      - name: bandage v0.2.1 trial (non-blocking)
+      - name: bandage v0.2.1
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 5
         run: |
           stage="unsupported architecture $(uname -m)"
           report_failure() {
             status=$?
             if [ "$status" -ne 0 ]; then
-              echo "::error title=bandage trial did not run::Failed at: $stage (exit $status)"
-              printf '## bandage trial did not run\n\nFailed at: %s (exit %s)\n' "$stage" "$status" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error title=bandage failed::Failed at: $stage (exit $status)"
+              printf '## bandage failed\n\nFailed at: %s (exit %s)\n' "$stage" "$status" >> "$GITHUB_STEP_SUMMARY"
             fi
           }
           trap report_failure EXIT
@@ -116,7 +119,7 @@ jobs:
               exit 1
               ;;
           esac
-          work="$RUNNER_TEMP/bandage-trial"
+          work="$RUNNER_TEMP/bandage"
           mkdir -p "$work/bin"
           stage="download of $archive"
           curl -fsSL --max-time 120 -o "$work/$archive" "$url"
@@ -132,19 +135,19 @@ jobs:
           stage="bandage human report"
           rc=0
           TIMEFORMAT=%R
-          { time "$bandage" --format human --color never --top 0 --fail-on never . > "$work/report.log" 2>&1; } 2> "$work/runtime" || rc=$?
+          { time "$bandage" --format human --color never --top 0 --fail-on error . > "$work/report.log" 2>&1; } 2> "$work/runtime" || rc=$?
           runtime=$(cat "$work/runtime")
           cat "$work/report.log"
           echo "bandage exit code: $rc, runtime: ${runtime}s"
 
           stage="bandage annotations"
           github_rc=0
-          "$bandage" --format github --top 0 --fail-on never . || github_rc=$?
+          "$bandage" --format github --top 0 --fail-on error . || github_rc=$?
           echo "bandage annotations exit code: $github_rc"
 
           stage="step summary"
           {
-            echo "## bandage trial (non-blocking)"
+            echo "## bandage"
             echo
             echo "- Version: $version"
             echo "- Archive: $archive"
@@ -163,12 +166,15 @@ jobs:
           test "$github_rc" -lt 2
           stage="summary line missing from the bandage report"
           grep -Eq '^([0-9]+ errors?, [0-9]+ warnings?|no findings) in [0-9]+ files?$' "$work/report.log"
+          stage="bandage errors, see the report"
+          test "$rc" -eq 0
+          test "$github_rc" -eq 0
 
   linux-daemon:
     name: Real daemon on Linux
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Clang
         run: |
@@ -213,7 +219,7 @@ jobs:
     env:
       BLOOD_MACOS_SHA256: "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: |
@@ -245,6 +251,9 @@ jobs:
           file build/ballastd-blood | grep -q 'Mach-O 64-bit executable arm64'
           ./build/ballastd-blood --version
 
+      - name: Install, upgrade and uninstall smoke
+        run: bash scripts/install-smoke.sh build/ballastd-blood
+
       - name: Model checking
         run: |
           sh spec/run.sh | tee spec.log
@@ -260,17 +269,16 @@ jobs:
       - name: Behaviour
         run: python3 tests/behaviour.py blood
 
-      - name: bandage v0.2.1 trial (non-blocking)
+      - name: bandage v0.2.1
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 5
         run: |
           stage="unsupported architecture $(uname -m)"
           report_failure() {
             status=$?
             if [ "$status" -ne 0 ]; then
-              echo "::error title=bandage trial did not run::Failed at: $stage (exit $status)"
-              printf '## bandage trial did not run\n\nFailed at: %s (exit %s)\n' "$stage" "$status" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error title=bandage failed::Failed at: $stage (exit $status)"
+              printf '## bandage failed\n\nFailed at: %s (exit %s)\n' "$stage" "$status" >> "$GITHUB_STEP_SUMMARY"
             fi
           }
           trap report_failure EXIT
@@ -278,7 +286,7 @@ jobs:
           archive="bandage-macos-arm64.tar.gz"
           digest="e1488acb1da2da1181a6c737e68321811309519941bcfb06bb6e88bc0c05d2c8"
           url="https://github.com/anveld-dev/bandage/releases/download/v0.2.1/bandage-macos-arm64.tar.gz"
-          work="$RUNNER_TEMP/bandage-trial"
+          work="$RUNNER_TEMP/bandage"
           mkdir -p "$work/bin"
           stage="download of $archive"
           curl -fsSL --max-time 120 -o "$work/$archive" "$url"
@@ -294,19 +302,19 @@ jobs:
           stage="bandage human report"
           rc=0
           TIMEFORMAT=%R
-          { time "$bandage" --format human --color never --top 0 --fail-on never . > "$work/report.log" 2>&1; } 2> "$work/runtime" || rc=$?
+          { time "$bandage" --format human --color never --top 0 --fail-on error . > "$work/report.log" 2>&1; } 2> "$work/runtime" || rc=$?
           runtime=$(cat "$work/runtime")
           cat "$work/report.log"
           echo "bandage exit code: $rc, runtime: ${runtime}s"
 
           stage="bandage annotations"
           github_rc=0
-          "$bandage" --format github --top 0 --fail-on never . || github_rc=$?
+          "$bandage" --format github --top 0 --fail-on error . || github_rc=$?
           echo "bandage annotations exit code: $github_rc"
 
           stage="step summary"
           {
-            echo "## bandage trial (non-blocking)"
+            echo "## bandage"
             echo
             echo "- Version: $version"
             echo "- Archive: $archive"
@@ -325,3 +333,6 @@ jobs:
           test "$github_rc" -lt 2
           stage="summary line missing from the bandage report"
           grep -Eq '^([0-9]+ errors?, [0-9]+ warnings?|no findings) in [0-9]+ files?$' "$work/report.log"
+          stage="bandage errors, see the report"
+          test "$rc" -eq 0
+          test "$github_rc" -eq 0

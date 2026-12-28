@@ -1,7 +1,5 @@
 namespace ballast.text
 
-pub const GIB: u64 = 1073741824
-
 pub fn is_identifier(s: str) -> bool {
     if s.len() == 0 || s.len() > 63 { return false }
     for i in 0..s.len() {
