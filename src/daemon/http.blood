@@ -9,6 +9,7 @@ pub struct Request {
     query: str
     token: Option<str>
     origin: Option<str>
+    session: Option<str>
     host: str
     length: u64
     close: bool
@@ -63,6 +64,7 @@ pub fn parse_head(b: std.bytes.Bytes) -> Parsed {
         query
         token: .None
         origin: .None
+        session: .None
         host: ""
         length: 0
         close: first[2] == "HTTP/1.0"
@@ -90,6 +92,9 @@ pub fn parse_head(b: std.bytes.Bytes) -> Parsed {
             r.token = .Some(if value.len() > 7 && value[..7].clone().lower() == "bearer " { value[7..].clone().trim() } else { "" })
         } else if name == "origin" {
             r.origin = .Some(value)
+        } else if name == "ballastd-session" {
+            if r.session is .Some(_) || !ballast.text.is_identifier(value) { return refuse(400, "malformed ballastd-session") }
+            r.session = .Some(value)
         } else if name == "host" {
             r.host = value
         } else if name == "connection" {
@@ -181,6 +186,18 @@ test "a head with two lengths or a chunked body is refused" {
     let d = std.bytes.Bytes.new()
     d.push_str("POST /leases HTTP/1.1\r\ncontent-length: 99999999\r\n\r\n")
     assert parse_head(d) is .Bad { status: 413, .. }
+}
+
+test "a request names at most one session" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("POST /leases HTTP/1.1\r\nBallastd-Session: s1\r\n\r\n")
+    let named: Option<str> = if parse_head(b) is .Head(r) { r.session.clone() } else { .None }
+    assert named == .Some("s1")
+    for rows in ["ballastd-session: s1\r\nballastd-session: s1", "ballastd-session: ../x", "ballastd-session:"] {
+        let c = std.bytes.Bytes.new()
+        c.push_str("POST /leases HTTP/1.1\r\n$rows\r\n\r\n")
+        assert parse_head(c) is .Bad { status: 400, .. }
+    }
 }
 
 test "tokens are matched whole" {

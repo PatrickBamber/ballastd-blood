@@ -72,7 +72,7 @@ def over_http(d):
 
 
 def strangers(d):
-    routes = [("POST", "/leases"), ("DELETE", "/leases/x"), ("POST", "/leases/x/renew"), ("POST", "/reservations"), ("DELETE", "/reservations/x"), ("POST", "/reservations/x/renew"), ("POST", "/reservations/x/attribution"), ("POST", "/drain")]
+    routes = [("POST", "/leases"), ("DELETE", "/leases/x"), ("POST", "/leases/x/renew"), ("POST", "/reservations"), ("DELETE", "/reservations/x"), ("POST", "/reservations/x/renew"), ("POST", "/reservations/x/attribution"), ("POST", "/drain"), ("DELETE", "/sessions/x")]
     for name, token, want in (("no token", None, 401), ("a wrong token", "x" * 32, 401), ("a read token", READ, 403)):
         got = [d.call(method, path, {"owner": "x"}, token=token, fresh=True)[0] for method, path in routes]
         check(f"{name}: {len(routes)} mutating routes answer {want}", got == [want] * len(routes), got)

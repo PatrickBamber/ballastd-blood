@@ -7,7 +7,7 @@ const MAX_PENDING: u64 = 64
 const INPUT_GONE_GRACE: u64 = 2000000000
 const RACE_LOOK: u64 = 1000000000
 
-struct Pending { token: u64, exchange: ballast.client.Exchange, id: str, tool: str, batch: u64, frees: str = "", cut_at: u64 = 0, cut: bool = false }
+struct Pending { token: u64, exchange: ballast.client.Exchange, id: str, tool: str, batch: u64, frees: str = "", cut: bool = false }
 
 struct Batch { key: u64, left: u64, out: Vec<str>, list: bool }
 
@@ -17,6 +17,8 @@ struct Session {
     batches: Vec<Batch> = []
     next: u64 = 2
     helpers: Vec<std.sys.IoChild> = []
+    over_at: u64 = 0
+    over: bool = false
 }
 
 priv fn error_text(id: str, code: i64, message: str, data: Option<str>) -> str {
@@ -303,14 +305,17 @@ priv fn move_on(mut s: Session, mut poll: std.sys.Poller) needs { std.sys.Net, s
     }
 }
 
-/// Once input has ended, a request for memory that still waits is withdrawn, so that it does not keep the rest of the session held.
-priv fn hurry(mut s: Session) needs { std.sys.Net, std.sys.Clock } {
+/// Soon after input has ended, a request for memory that still waits is withdrawn and the helper releases the rest.
+/// Any other call is still answered, but the session does not stay held for it.
+priv fn hurry(mut s: Session) needs { std.sys.Process, std.sys.Net, std.sys.Clock } {
     let now = std.sys.Clock.now()
+    if s.over_at == 0 { s.over_at = now + INPUT_GONE_GRACE }
+    if now < s.over_at || s.over { return }
+    let waits = false
     for i in 0..s.pending.len() {
-        if !holds(s.pending[i].tool) || s.pending[i].cut { continue }
-        if s.pending[i].cut_at == 0 {
-            s.pending[i].cut_at = now + INPUT_GONE_GRACE
-        } else if now >= s.pending[i].cut_at {
+        if !holds(s.pending[i].tool) { continue }
+        waits = true
+        if !s.pending[i].cut {
             s.pending[i].cut = true
             if s.pending[i].exchange.deadline > now + RACE_LOOK { s.pending[i].exchange.deadline = now + RACE_LOOK }
             let f = std.os.from_raw(s.pending[i].exchange.fd)
@@ -318,9 +323,13 @@ priv fn hurry(mut s: Session) needs { std.sys.Net, std.sys.Clock } {
             let _ = std.os.into_raw(move f)
         }
     }
+    if !waits && s.helpers.len() > 0 {
+        s.helpers[0].close_stdin()
+        s.over = true
+    }
 }
 
-pub fn serve(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { ballast.client.Trouble } {
+pub fn serve(args: Vec<str>) -> u8 needs { std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { ballast.client.Trouble } {
     let a = ballast.client.parse_args(args, 1, ["--url", "--uds", "--link", "--token", "--timeout", "--transport"], [], 0)?
     if (a.get("--transport") ?? "stdio") != "stdio" { fail ballast.client.unsupported("only the stdio transport is supported") }
     std.sys.Process.ignore_sigpipe()
@@ -333,6 +342,9 @@ pub fn serve(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.P
         std.sys.IoError { .. } => false,
     }
     let inbox = std.bytes.Bytes.with_capacity(4096)
+    let id = "mcp-"
+    for b in std.sys.Random.bytes(16) ?? fail ballast.client.invalid("cannot name the session") { id.push_hex_u64(b.to_u64(), 2) }
+    endpoint.session = .Some(id)
     let s = Session { endpoint }
     let ended = false
     let ready: Vec<std.sys.PollEvent> = []
@@ -345,7 +357,7 @@ pub fn serve(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.P
             let now = std.sys.Clock.now()
             let until: Option<u64> = .None
             for p in s.pending {
-                let due = if p.cut_at > 0 && !p.cut { p.cut_at } else { p.exchange.deadline }
+                let due = if now < s.over_at && s.over_at < p.exchange.deadline { s.over_at } else { p.exchange.deadline }
                 let left = if due > now { due - now } else { 0 }
                 until = .Some(if until is .Some(u) && u < left { u } else { left })
             }
@@ -381,6 +393,7 @@ pub fn serve(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.P
         }
         if ended { hurry(mut s) }
         move_on(mut s, mut poll)
+        if ended { hurry(mut s) }
     }
     end_helper(move s)
     std.sys.Poll.close(mut poll) ?? ()
