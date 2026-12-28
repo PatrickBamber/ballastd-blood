@@ -59,13 +59,15 @@ test "the guard of a Mac refuses at the warning and the critical level only" {
     }
 }
 
-@target(os: "macos")
 test "an admission on a Mac under pressure fails with memory_thrashing" {
     provide { std.Unsafe, std.sys.Clock.Fixed, std.sys.Fs.Empty, std.sys.Stdio.Null } {
         let levels: [u64; 2] = [2, 4]
         for level in levels {
             provide { ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin, CannedMac(level) } {
                 let e = engine_of()?
+                let blocked: (u64, str) = try { admit_under(e.strained())?; (0, "") } catch { Problem { status, code, .. } => (status.to_u64(), code.clone()) }
+                assert blocked == (503, "memory_thrashing")
+                if !ballast.host.is_macos() { continue }
                 let want = Want { conn: 1, is_lease: false, owner: "a", need: [1048576u64].to_vec(), since: 0 }
                 let refused: (u64, str) = try { let _ = attempt(mut e, mut want)?; (0, "") } catch { Problem { status, code, .. } => (status.to_u64(), code.clone()) }
                 assert refused == (503, "memory_thrashing")

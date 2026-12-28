@@ -1153,6 +1153,11 @@ priv fn barred(e: Engine, w: Want, label: str, victims: Vec<u64>, now: u64) -> O
     .None
 }
 
+/// Refuses an admission for what the guard found.
+priv fn admit_under(pressure: Option<str>) fails { Problem } {
+    if pressure is .Some(why) { fail problem(503, "memory_thrashing", "admission blocked: $why") }
+}
+
 priv fn attempt(mut e: Engine, mut w: Want) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin } fails { Problem } {
     let label = if w.is_lease { "${e.cfg.specs[w.spec].name}-${ballast.text.hex12(w.ticket)}" } else { hold_name(w.ticket) }
     if e.core.draining && w.is_lease { fail e.refused(.Draining, label, w.owner) }
@@ -1171,7 +1176,7 @@ priv fn attempt(mut e: Engine, mut w: Want) -> Option<Reply> needs { std.sys.Fs,
     }
     if w.target is .None && (w.cgroup is .Some(_) || w.pid is .Some(_)) { w.target = .Some(resolve(w.cgroup, w.pid)?) }
     if e.core.draining { fail e.refused(.Draining, label, w.owner) }
-    if e.thrashing() is .Some(why) { fail problem(503, "memory_thrashing", "admission blocked: $why") }
+    admit_under(e.thrashing())?
     e.sweep()?
     if w.target is .Some(target) { e.refuse_overlap(target, w.ticket)? }
     let now = std.sys.Clock.now()
