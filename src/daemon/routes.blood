@@ -9,7 +9,7 @@ priv fn now_reply(r: Reply) -> Routed {
     Routed { reply: .Some(Reply { status: r.status, body: r.body.clone(), retry: r.retry }) }
 }
 
-priv fn acquire(mut e: Engine, body: [u8], conn: u64) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } fails { Problem } {
+priv fn acquire(mut e: Engine, body: [u8], conn: u64) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin } fails { Problem } {
     let f = Form.parse(body)?
     let workload = f.need_identifier("workload")
     let owner = f.need_identifier("owner")
@@ -50,7 +50,7 @@ priv fn target_of(mut f: Form, boot: str) -> (Option<str>, Option<u32>, Option<s
     (cgroup, if pid is .Some(p) { .Some(p.to_u32()) } else { .None }, foreign)
 }
 
-priv fn reserve(mut e: Engine, body: [u8], conn: u64) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } fails { Problem } {
+priv fn reserve(mut e: Engine, body: [u8], conn: u64) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin } fails { Problem } {
     let f = Form.parse(body)?
     let bytes = f.count("bytes")
     let size = f.text("size", 32)
@@ -117,7 +117,7 @@ priv fn renew_hold_of(mut e: Engine, id: str, body: [u8]) -> Reply needs { std.s
     e.renew_hold(id, owner, if ttl is .Some(s) { .Some(ballast.text.nanos(s)) } else { .None })?
 }
 
-priv fn attribute(mut e: Engine, id: str, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } fails { Problem } {
+priv fn attribute(mut e: Engine, id: str, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin, std.sys.Process } fails { Problem } {
     let f = Form.parse(body)?
     let owner = f.need_identifier("owner")
     let target = target_of(mut f, e.boot)
@@ -134,7 +134,7 @@ priv fn owner_only(body: [u8]) -> str fails { Problem } {
     owner
 }
 
-priv fn release(mut e: Engine, id: str, body: [u8], conn: u64) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Problem } {
+priv fn release(mut e: Engine, id: str, body: [u8], conn: u64) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin } fails { Problem } {
     let f = Form.parse(body)?
     let owner = f.need_identifier("owner")
     let wait = f.boolean("wait", true)
@@ -142,7 +142,7 @@ priv fn release(mut e: Engine, id: str, body: [u8], conn: u64) -> Option<Reply> 
     e.release_lease(id, owner, wait, conn)?
 }
 
-priv fn drain(mut e: Engine, body: [u8], conn: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Problem } {
+priv fn drain(mut e: Engine, body: [u8], conn: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin } fails { Problem } {
     let close = false
     let approved: Option<Vec<str>> = .None
     let pid: Option<u64> = .None
@@ -157,7 +157,7 @@ priv fn drain(mut e: Engine, body: [u8], conn: u64) needs { std.sys.Fs, std.sys.
     e.drain(conn, close, approved)?
 }
 
-priv fn plan(mut e: Engine, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } fails { Problem } {
+priv fn plan(mut e: Engine, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, std.sys.Process, ballast.host.Darwin } fails { Problem } {
     let f = Form.parse(body)?
     let workload = f.need_identifier("workload")
     (move f).finish()?
@@ -222,7 +222,7 @@ pub fn authorize(e: Engine, tokens: Tokens, r: Request) -> bool fails { Problem 
     true
 }
 
-pub fn route(mut e: Engine, r: Request, body: [u8], conn: u64) -> Routed needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } fails { Problem } {
+pub fn route(mut e: Engine, r: Request, body: [u8], conn: u64) -> Routed needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin } fails { Problem } {
     let parts = r.path[1..].clone().split("/")
     let allow = allowed_methods(parts)
     if allow.len() == 0 { fail problem(404, "not_found", "Not Found") }

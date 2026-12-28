@@ -72,6 +72,12 @@ It has no forked children, which share pages, and no lag in the counters. `tests
 
 Without the clock, the holders or the second look, the checker shows a run in which somebody waits forever. `spec/run.sh` prints these as VIOLATED.
 
+## Platforms
+
+The proofs and the mutants are about code that has no I/O and is the same on every platform. They run on Linux and on macOS with the same result.
+The parsers of `vm_stat` and `sysctl`, the choice of the lowest estimate and the rule that tells a process group from a later one with its id are unit tests over fixed text and
+fixed facts, so they run on Linux too. `tests/smoke.py` and `tests/behaviour.py` put the real daemon through its steps on either system.
+
 ## What this does not show
 
 - The models are small: two workloads and a reservation, two identifiers and five ticks, four clients and two places, two grants, a reservation and two crashes. A proof covers all states of that model, not every number.
@@ -79,6 +85,19 @@ Without the clock, the holders or the second look, the checker shows a run in wh
 - "Below the floor" is judged by the last sweep. Memory that another program takes after it is seen at the next one.
 - The choice of victims, cooldowns, HTTP, the journal's bytes and process handling are not in the models. `tests` covers those on the real binary. The TLA rule CoolEvictsNobody is such a test.
 - 15 of the 18 faults of the TLA specification have a mutant of the same name here. `overHold` has none, because the unsigned arithmetic would stop the program. `ignoreCool` and `earlyCool` concern cooldowns, which are not modelled.
+
+## Benchmark on macOS
+
+`bench/macos.py` starts both daemons in turn on one Apple Silicon Mac that was also in ordinary use, 12 rounds after a warm-up. Python is ballastd `v0.6.3` on Python 3.13.
+Each figure is the median, with the quartiles in brackets.
+
+| | Samples each | ballastd-blood 0.2.0 | Python |
+|---|---|---|---|
+| Start to `/ready`, ms | 12 | 30.3 (25.1 to 36.4) | 320.5 (314.7 to 341.4) |
+| Acquire over HTTP, ms | 120 | 10.5 (10.0 to 11.1) | 35.7 (34.9 to 37.7) |
+| Resident memory when idle, MiB | 12 | 3.2 (3.2 to 3.2) | 64.0 (64.0 to 64.1) |
+
+It is one machine and one session, and says nothing about Linux or about a loaded daemon.
 
 ## Conformance
 

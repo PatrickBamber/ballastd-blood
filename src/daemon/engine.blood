@@ -1,6 +1,7 @@
 namespace ballast.daemon
 
 pub const SIGTERM: i32 = 15
+pub const SIGKILL: i32 = 9
 pub const SECOND: u64 = 1000000000
 pub const LONGEST_COOLDOWN: u64 = 900000000000
 pub const KEPT_ENDINGS: u64 = 256
@@ -9,6 +10,8 @@ pub const SETTLE_TIME: u64 = 5000000000
 /// The time that the memory counters of a stopped workload need to show that it is gone, with a margin.
 const VERIFY_TIME: u64 = 2500000000
 const LAST_TRY: u64 = 20000000
+const MOST_SWAP_RATE: u64 = 104857600
+const LEAST_SWAP_ROOM: u64 = 8589934592
 pub const NEVER: u64 = 18446744073709551615
 pub const LAST_LOOK: u64 = 5000000000
 
@@ -45,7 +48,8 @@ pub fn outcome_of(reason: str, exit: Option<Exit>) -> str {
 }
 
 /// `ours` says that this daemon started the process and can therefore collect its wait status;
-/// it cannot for a workload that it adopted after a restart.
+/// it cannot for a workload that it adopted after a restart. `seen` are the members of its process group at the last
+/// look, on macOS only.
 pub struct Proc {
     lease: u64
     wid: str
@@ -70,6 +74,7 @@ pub struct Proc {
     reap_by: u64 = 0
     settle_by: u64 = 0
     waiters: Vec<u64> = []
+    seen: Vec<ballast.host.Being> = []
 }
 
 pub struct Note {
@@ -137,6 +142,21 @@ pub struct Drain {
 
 pub struct Answer { conn: u64, reply: Reply }
 
+/// How fast macOS writes to its swap files, from two readings that are at least a second apart.
+@derive(Copy)
+pub struct SwapRate {
+    at: u64 = 0
+    written: u64 = 0
+    rate: u64 = 0
+}
+
+pub fn SwapRate.next(r: SwapRate, now: u64, written: u64) -> SwapRate {
+    if r.at == 0 || now < r.at || written < r.written { return SwapRate { at: now, written } }
+    if now - r.at < SECOND { return r }
+    let took = (now - r.at) / 1000000
+    SwapRate { at: now, written, rate: (written - r.written) / 1024 * 1000 / took * 1024 }
+}
+
 /// `recovered` includes `coming`, which is freed without stopping anyone else.
 pub struct Plan {
     victims: Vec<u64>
@@ -162,6 +182,8 @@ pub struct Engine {
     self_path: str
     memory: Option<ballast.host.Memory> = .None
     pressure: Option<ballast.host.Pressure> = .None
+    strain: Option<ballast.host.Strain> = .None
+    swap_rate: SwapRate = SwapRate {}
     gpu_problem: Option<str> = .None
     sweep_error: Option<str> = .None
     swept_at: u64 = 0
@@ -185,7 +207,7 @@ pub fn Note.aim(mut n: Note, c: Claim) {
     n.inode = c.inode
 }
 
-priv fn located(c: Claim) -> Option<Claim> needs { std.sys.Fs } fails { ballast.host.ProbeError } {
+priv fn located(c: Claim) -> Option<Claim> needs { std.sys.Fs, ballast.host.DynLib, ballast.host.Darwin } fails { ballast.host.ProbeError } {
     let out = c.clone()
     if c.cgroup is .None {
         let leader = ballast.host.leader_of(c.pid)? ?? return .None
@@ -196,7 +218,7 @@ priv fn located(c: Claim) -> Option<Claim> needs { std.sys.Fs } fails { ballast.
     .Some(out)
 }
 
-priv fn relate(mut claims: Vec<Option<Claim>>, scopes: Vec<str>) needs { std.sys.Fs, ballast.host.Kinship } {
+priv fn relate(mut claims: Vec<Option<Claim>>, scopes: Vec<str>) needs { std.sys.Fs, ballast.host.Kinship, ballast.host.DynLib, ballast.host.Darwin } {
     if !claims.any({ c => c is .Some(one) && one.cgroup is .None }) { return }
     let members: Vec<(u32, str)> = []
     for scope in scopes {
@@ -219,10 +241,11 @@ priv fn relate(mut claims: Vec<Option<Claim>>, scopes: Vec<str>) needs { std.sys
     }
 }
 
-priv fn resolve(cgroup: Option<str>, pid: Option<u32>) -> Claim needs { std.sys.Fs } fails { Problem } {
+priv fn resolve(cgroup: Option<str>, pid: Option<u32>) -> Claim needs { std.sys.Fs, ballast.host.DynLib, ballast.host.Darwin } fails { Problem } {
     if cgroup is .Some(path) {
+        if ballast.host.is_macos() { fail problem(422, "invalid_reservation", "cannot measure cgroup '$path': macOS has no cgroups, name a pid") }
         let inode = ballast.host.scope_inode(path) ?? fail problem(422, "invalid_reservation", "cannot measure cgroup '$path': it does not exist")
-        let seen = ballast.host.read_scope(path) ?? fail problem(422, "invalid_reservation", "cannot measure cgroup '$path': its memory cannot be read")
+        let seen = ballast.host.read_scope(path, []) ?? fail problem(422, "invalid_reservation", "cannot measure cgroup '$path': its memory cannot be read")
         if seen.removed || (ballast.host.scope_inode(path) ?? 0) != inode { fail problem(422, "invalid_reservation", "cannot measure cgroup '$path': it was replaced meanwhile") }
         return Claim { cgroup: .Some(path.clone()), inode, group: .Some(path.clone()) }
     }
@@ -241,7 +264,7 @@ priv fn scopes_of(e: Engine) -> Vec<str> {
     out
 }
 
-priv fn Engine.refuse_overlap(e: Engine, target: Claim, but: u64) needs { std.sys.Fs, ballast.host.Kinship } fails { Problem } {
+priv fn Engine.refuse_overlap(e: Engine, target: Claim, but: u64) needs { std.sys.Fs, ballast.host.Kinship, ballast.host.DynLib, ballast.host.Darwin } fails { Problem } {
     let claims: Vec<Option<Claim>> = [located(target) ?? fail problem(422, "invalid_reservation", "cannot tell what a reservation measures")]
     for n in e.notes {
         if n.id != but && n.target() is .Some(c) {
@@ -260,9 +283,9 @@ priv fn Engine.refuse_overlap(e: Engine, target: Claim, but: u64) needs { std.sy
     }
 }
 
-priv fn note_usage(n: Note, workloads: u64) -> Option<u64> needs { std.sys.Fs } fails { ballast.host.ProbeError } {
+priv fn note_usage(n: Note, workloads: u64) -> Option<u64> needs { std.sys.Fs, ballast.host.DynLib, ballast.host.Darwin } fails { ballast.host.ProbeError } {
     if n.cgroup is .Some(group) {
-        let seen = ballast.host.read_scope(group)?
+        let seen = ballast.host.read_scope(group, [])?
         if seen.removed || ballast.host.scope_inode(group)? != n.inode { return .None }
         return .Some(seen.working_set)
     }
@@ -342,7 +365,22 @@ priv fn gpu_in(groups: Vec<(str, u64)>, scope: str) -> u64 {
     sum
 }
 
-priv fn observe(mut e: Engine, now: u64) -> ballast.core.Reading needs { std.sys.Fs, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } fails { ballast.host.ProbeError } {
+/// Remembers who is in a proven process group, so that it can still be told from a later one when its first process is gone.
+priv fn Engine.look_again(mut e: Engine, at: u64) needs { ballast.host.DynLib, ballast.host.Darwin } {
+    if !ballast.host.is_macos() || e.is_fake() { return }
+    let group = ballast.host.look_at_group(e.procs[at].scope, e.procs[at].seen) ?? return
+    if group.proven { e.procs[at].seen = group.members }
+}
+
+/// The first process of a workload that this daemon started stays unreaped on macOS until its group is empty. After that
+/// the group id may belong to somebody else, so nobody asks for it again.
+priv fn state_of(e: Engine, at: u64) -> ballast.host.ScopeState needs { std.sys.Fs, ballast.host.DynLib, ballast.host.Darwin } fails { ballast.host.ProbeError } {
+    let p = e.procs[at]
+    if ballast.host.is_macos() && p.ours && p.exit is .Some(_) { return .Removed }
+    ballast.host.scope_state(p.scope, p.seen)?
+}
+
+priv fn observe(mut e: Engine, now: u64) -> ballast.core.Reading needs { std.sys.Fs, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, std.sys.Process, ballast.host.Darwin } fails { ballast.host.ProbeError } {
     let jobs: Vec<ballast.core.JobReading> = []
     let holds: Vec<ballast.core.HoldReading> = []
     let available: Vec<u64> = []
@@ -359,7 +397,8 @@ priv fn observe(mut e: Engine, now: u64) -> ballast.core.Reading needs { std.sys
     let first = ballast.host.read_memory()?
     let note_host: Vec<Option<u64>> = []
     for i in 0..e.procs.len() {
-        let seen = ballast.host.read_scope(e.procs[i].scope)?
+        e.look_again(i)
+        let seen = ballast.host.read_scope(e.procs[i].scope, e.procs[i].seen)?
         e.procs[i].host_used = seen.working_set
         e.procs[i].measured = !seen.removed || e.procs[i].pid != 0
     }
@@ -377,7 +416,9 @@ priv fn observe(mut e: Engine, now: u64) -> ballast.core.Reading needs { std.sys
     let alone = measurable(claims, scopes)
     let workloads: u64 = 0
     if e.notes.any({ n => n.pid is .Some(_) }) {
-        for scope in scopes { workloads += ballast.host.scope_anon(scope)? }
+        for p in e.procs {
+            if p.scope.len() > 0 { workloads += ballast.host.scope_anon(p.scope, p.seen)? }
+        }
     }
     for i in 0..e.notes.len() {
         note_host.push(if alone[i] { note_usage(e.notes[i], workloads) ?? .None } else { .None })
@@ -434,7 +475,7 @@ priv fn observe(mut e: Engine, now: u64) -> ballast.core.Reading needs { std.sys
     ballast.core.Reading { generation, taken_at: now, available, jobs, holds }
 }
 
-pub fn Engine.sweep(mut e: Engine) needs { std.sys.Fs, std.sys.Clock, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } fails { Problem } {
+pub fn Engine.sweep(mut e: Engine) needs { std.sys.Fs, std.sys.Clock, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, std.sys.Process, ballast.host.Darwin } fails { Problem } {
     let now = std.sys.Clock.now()
     let failed: Option<str> = try {
         let reading = observe(mut e, now)?
@@ -454,8 +495,26 @@ pub fn Engine.sweep(mut e: Engine) needs { std.sys.Fs, std.sys.Clock, ballast.ho
     e.swept_wall = std.time.format_rfc3339(std.sys.Clock.wall())
 }
 
-pub fn Engine.thrashing(mut e: Engine) -> Option<str> needs { std.sys.Fs } {
+/// The guard of macOS, which has no PSI. A figure that cannot be read refuses the admission.
+priv fn Engine.strained(mut e: Engine) -> Option<str> needs { std.sys.Clock, std.sys.Process, ballast.host.DynLib, ballast.host.Darwin } {
+    let now = std.sys.Clock.now()
+    let seen = try {
+        let s = ballast.host.read_strain()?
+        e.swap_rate = e.swap_rate.next(now, s.swapped_out)
+        if s.reason is .None && e.swap_rate.rate >= MOST_SWAP_RATE { s.reason = .Some("macOS writes ${e.swap_rate.rate / 1048576} MiB/s to swap") }
+        if s.reason is .None && ballast.host.swap_room()? < LEAST_SWAP_ROOM { s.reason = .Some("less than 8 GiB of disk space is free for swap") }
+        s
+    } catch {
+        ballast.host.ProbeError { detail } => ballast.host.Strain { reason: .Some("the memory pressure of this Mac cannot be read: $detail"), failed: true },
+    }
+    let why = seen.reason.clone()
+    e.strain = .Some(seen)
+    why
+}
+
+pub fn Engine.thrashing(mut e: Engine) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ballast.host.DynLib, ballast.host.Darwin } {
     if !e.cfg.psi_guard || e.is_fake() { return .None }
+    if ballast.host.is_macos() { return e.strained() }
     let p = ballast.host.read_pressure() ?? return .None
     let some = p.some_avg10
     let full = p.full_avg10
@@ -640,15 +699,41 @@ pub fn Engine.refused(e: Engine, r: ballast.core.Refusal, name: str, owner: str)
     }
 }
 
-priv fn launch(mut e: Engine, spec: u64, scope: str) -> (u32, u64) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
-    let base = "${ballast.host.CGROUP_ROOT}$scope"
+/// Names the new process in the journal before it may run the program of the workload. If the daemon dies first, the gate
+/// closes and the helper ends without starting anything, so no workload can run that the journal does not name.
+priv fn open_gate(mut e: Engine, at: u64, mut child: std.sys.IoChild) needs { std.sys.Fs, ballast.host.DynLib, ballast.host.Darwin, std.sys.Process } fails { Problem } {
+    let pid = child.pid()
+    let born = (ballast.host.start_ticks(pid) ?? .None) ?? fail problem(502, "driver_error", "the launch helper ended at once")
+    let lease = e.procs[at].lease
+    e.procs[at].scope = ballast.host.group_scope(pid, born)
+    e.procs[at].pid = pid
+    e.procs[at].ticks = born
+    e.procs[at].ours = true
     try {
-        std.sys.Fs.create_dir_mode(base, 493)?
+        e.journal.append("{\"t\":\"proc\",\"lease\":$lease,\"pid\":$pid,\"ticks\":$born}")?
     } catch {
-        std.sys.IoError { .. } => fail problem(502, "driver_error", "cannot create workload scope $scope"),
+        StoreError { detail } => fail problem(503, "state_store_error", detail),
+    }
+    try {
+        child.write_all([1])?
+        child.close_stdin()
+    } catch {
+        std.sys.IoError { .. } => fail problem(502, "driver_error", "the launch helper ended before its workload"),
+    }
+}
+
+priv fn launch(mut e: Engine, at: u64, spec: u64, scope: str) -> (u32, u64) needs { std.sys.Fs, std.sys.Process, ballast.host.DynLib, ballast.host.Darwin } fails { Problem } {
+    let base = "${ballast.host.CGROUP_ROOT}$scope"
+    let grouped = ballast.host.is_macos()
+    if !grouped {
+        try {
+            std.sys.Fs.create_dir_mode(base, 493)?
+        } catch {
+            std.sys.IoError { .. } => fail problem(502, "driver_error", "cannot create workload scope $scope"),
+        }
     }
     if ballast.host.is_windows() { return launch_in_job(e.cfg.specs[spec], base)? }
-    let args: Vec<str> = ["enter", "$base/cgroup.procs", "--"]
+    let args: Vec<str> = ["enter", if grouped { GATE } else { "$base/cgroup.procs" }, "--"]
     for a in e.cfg.specs[spec].argv { args.push(a.clone()) }
     let env: Vec<str> = []
     let has_path = false
@@ -667,8 +752,20 @@ priv fn launch(mut e: Engine, spec: u64, scope: str) -> (u32, u64) needs { std.s
         timeout_ns: 0
         raw_win_args: .None
     }
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let options = std.sys.SpawnOptions { stdin: if grouped { .Pipe } else { .Null }, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
     let child = std.sys.spawn_io(cmd, options) ?? fail problem(502, "driver_error", "cannot start the launch helper")
+    if grouped {
+        let stuck: Option<Problem> = try {
+            open_gate(mut e, at, mut child)?
+            .None
+        } catch {
+            p => .Some(p),
+        }
+        if stuck is .Some(p) {
+            (move child).abort()
+            fail problem(p.status, p.code, p.message)
+        }
+    }
     let said = std.bytes.Bytes.new()
     let quiet = try {
         while child.read_stdout_within(mut said, 5000000000)? > 0 {}
@@ -686,16 +783,20 @@ priv fn launch(mut e: Engine, spec: u64, scope: str) -> (u32, u64) needs { std.s
         .Err(left) => (move left).child.abort(),
     }
     let ticks = ballast.host.start_ticks(pid) ?? .None
-    let group = ballast.host.cgroup_of(pid) ?? .None
-    if ticks is .None || group != .Some(scope.clone()) {
+    let inside = if grouped { ticks == .Some(e.procs[at].ticks) } else { (ballast.host.cgroup_of(pid) ?? .None) == .Some(scope.clone()) }
+    if ticks is .None || !inside {
         fail problem(502, "start_failed", "the workload exited or left its scope while it started")
     }
     (pid, ticks ?? 0)
 }
 
-priv fn signal_scope(scope: str) needs { std.sys.Fs, std.sys.Process } {
+priv fn signal_scope(scope: str, seen: Vec<ballast.host.Being>) needs { std.sys.Fs, std.sys.Process, ballast.host.DynLib, ballast.host.Darwin } {
     if ballast.host.is_windows() {
         interrupt_job(scope)
+        return
+    }
+    if ballast.host.is_macos() {
+        ballast.host.signal_group(scope, seen, SIGTERM)
         return
     }
     let pids = ballast.host.scope_pids(scope) ?? []
@@ -818,7 +919,7 @@ priv fn commit(mut e: Engine, record: ballast.core.Record) needs { std.sys.Fs } 
     }
 }
 
-priv fn grant_lease(mut e: Engine, w: Want, now: u64) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } fails { Problem } {
+priv fn grant_lease(mut e: Engine, w: Want, now: u64) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin } fails { Problem } {
     let id = w.ticket
     let name = lease_name(id)
     let wid = "${e.cfg.specs[w.spec].name[..if e.cfg.specs[w.spec].name.len() > 48 { 48 } else { e.cfg.specs[w.spec].name.len() }]}-${ballast.text.hex12(id)}"
@@ -835,13 +936,13 @@ priv fn grant_lease(mut e: Engine, w: Want, now: u64) -> Reply needs { std.sys.F
             fail e.refused(r, wid, w.owner)
         },
     }
-    let scope = if e.is_fake() { "" } else { "${e.parent}/$wid" }
+    let scope = if e.is_fake() || ballast.host.is_macos() { "" } else { "${e.parent}/$wid" }
     e.procs.push(Proc { lease: id, wid: wid.clone(), spec: w.spec, scope: scope.clone() })
     let at = e.procs.len() - 1
     let failed: Option<Problem> = try {
         commit(mut e, .Grant(e.core.jobs[e.core.job_at(id) ?? 0].clone()))?
         if !e.is_fake() {
-            let started = launch(mut e, w.spec, scope)?
+            let started = launch(mut e, at, w.spec, scope)?
             e.procs[at].pid = started.0
             e.procs[at].ticks = started.1
             e.procs[at].ours = true
@@ -932,7 +1033,7 @@ priv fn ended_before(exit: Option<Exit>) -> bool {
 }
 
 /// A workload that has already ended by itself is recorded as exited, whatever asked for the stop.
-pub fn Engine.begin_stop(mut e: Engine, lease: u64, asked: str, cause_kind: str, cause_id: str, cause_spec: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+pub fn Engine.begin_stop(mut e: Engine, lease: u64, asked: str, cause_kind: str, cause_id: str, cause_spec: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin } {
     let .Some(at) = e.proc_at(lease) else { return }
     if e.procs[at].reason.len() > 0 { return }
     let late = has_exited(e, at) && (asked == "owner" || asked == "expired" || asked == "evicted" || asked == "drain" || (asked == "shutdown" && ended_before(e.procs[at].exit)))
@@ -946,7 +1047,7 @@ pub fn Engine.begin_stop(mut e: Engine, lease: u64, asked: str, cause_kind: str,
     e.core.stop_job(lease) ?? ()
     commit(mut e, .Stop(lease)) ?? ()
     audit("event=workload.stop lease_id=${lease_name(lease)} workload_id=${e.procs[at].wid} reason=$reason")
-    if !e.is_fake() { signal_scope(e.procs[at].scope) }
+    if !e.is_fake() { signal_scope(e.procs[at].scope, e.procs[at].seen) }
     let now = std.sys.Clock.now()
     e.procs[at].stop_by = now + e.cfg.specs[e.procs[at].spec].grace
     e.procs[at].reap_by = now + REAP_TIME
@@ -1055,7 +1156,7 @@ priv fn barred(e: Engine, w: Want, label: str, victims: Vec<u64>, now: u64) -> O
     .None
 }
 
-priv fn attempt(mut e: Engine, mut w: Want) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } fails { Problem } {
+priv fn attempt(mut e: Engine, mut w: Want) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin } fails { Problem } {
     let label = if w.is_lease { "${e.cfg.specs[w.spec].name}-${ballast.text.hex12(w.ticket)}" } else { hold_name(w.ticket) }
     if e.core.draining && w.is_lease { fail e.refused(.Draining, label, w.owner) }
     try {
@@ -1154,7 +1255,7 @@ priv fn attempt(mut e: Engine, mut w: Want) -> Option<Reply> needs { std.sys.Fs,
     }
 }
 
-pub fn Engine.ask(mut e: Engine, move w: Want) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } {
+pub fn Engine.ask(mut e: Engine, move w: Want) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin } {
     let want = move w
     want.ticket = e.core.issue(salt())
     want.looked = std.sys.Clock.now()
@@ -1164,6 +1265,7 @@ pub fn Engine.ask(mut e: Engine, move w: Want) -> Option<Reply> needs { std.sys.
         p => .Some(p.reply()),
     }
     if reply is .None {
+        audit("event=request.queued owner=${want.owner} waiting=${e.core.queue.len()}")
         e.wants.push(move want)
     } else {
         e.core.dequeue(want.ticket)
@@ -1171,7 +1273,7 @@ pub fn Engine.ask(mut e: Engine, move w: Want) -> Option<Reply> needs { std.sys.
     reply
 }
 
-pub fn Engine.pump(mut e: Engine, force: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } {
+pub fn Engine.pump(mut e: Engine, force: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin } {
     if e.wants.len() == 0 { return }
     let kept: Vec<Want> = []
     let todo = std.mem.replace(mut e.wants, [])
@@ -1207,7 +1309,7 @@ pub fn Engine.forget(mut e: Engine, conn: u64) {
     e.wants.retain({ w => w.conn != conn })
 }
 
-priv fn finish(mut e: Engine, at: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } {
+priv fn finish(mut e: Engine, at: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, std.sys.Process, ballast.host.Darwin } {
     let lease = e.procs[at].lease
     let verified = std.sys.Clock.now()
     let owner = if e.core.job_at(lease) is .Some(i) { e.core.jobs[i].owner.clone() } else { "" }
@@ -1262,9 +1364,25 @@ priv fn exit_note(exit: Option<Exit>) -> str {
     if x.signal is .Some(n) { " signal=$n" } else { "" }
 }
 
-pub fn Engine.reap(mut e: Engine) needs { Reap, std.sys.Fs } {
+/// Collects the wait status of one workload on macOS. Its first process keeps the id of the group from being used again,
+/// so it is reaped only when no other member is left.
+/// `look_at_stops` asks for this again once it has seen the group empty: the last member may end between two looks, and
+/// a workload that is forgotten before its first process is reaped leaves a zombie for as long as the daemon runs.
+priv fn Engine.reap_group(mut e: Engine, at: u64) needs { Reap, ballast.host.DynLib, ballast.host.Darwin } {
+    if !e.procs[at].ours || e.procs[at].exit is .Some(_) || e.procs[at].pid == 0 { return }
+    let group = ballast.host.look_at_group(e.procs[at].scope, e.procs[at].seen) ?? return
+    if group.members.len() > 0 { return }
+    let status: i32 = 0
+    if Reap.any(e.procs[at].pid.to_i32(), mut status, 1) > 0 { e.procs[at].exit = .Some(exit_of(status)) }
+}
+
+pub fn Engine.reap(mut e: Engine) needs { Reap, std.sys.Fs, ballast.host.DynLib, ballast.host.Darwin } {
     if std.os.target() is .Windows {
         e.reap_jobs()
+        return
+    }
+    if ballast.host.is_macos() {
+        for i in 0..e.procs.len() { e.reap_group(i) }
         return
     }
     loop {
@@ -1277,7 +1395,7 @@ pub fn Engine.reap(mut e: Engine) needs { Reap, std.sys.Fs } {
     }
 }
 
-pub fn Engine.look_at_stops(mut e: Engine) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } {
+pub fn Engine.look_at_stops(mut e: Engine) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.daemon.Reap, ballast.host.Darwin, std.sys.Process } {
     let any = false
     let i: u64 = 0
     while i < e.procs.len() {
@@ -1286,8 +1404,14 @@ pub fn Engine.look_at_stops(mut e: Engine) -> bool needs { std.sys.Fs, std.sys.C
             i += 1
             continue
         }
+        let grouped = ballast.host.is_macos()
+        if grouped {
+            e.look_again(i)
+            e.reap_group(i)
+        }
         let scope = e.procs[i].scope.clone()
-        let state = if e.is_fake() { ballast.host.ScopeState.Removed } else { ballast.host.scope_state(scope) ?? ballast.host.ScopeState.Pinned }
+        let state = if e.is_fake() { ballast.host.ScopeState.Removed } else { state_of(e, i) ?? ballast.host.ScopeState.Pinned }
+        if grouped && state == ballast.host.ScopeState.Removed { e.reap_group(i) }
         let unread = awaits_status(e, i, now)
         if state == ballast.host.ScopeState.Released && !unread {
             let gone = try {
@@ -1304,10 +1428,14 @@ pub fn Engine.look_at_stops(mut e: Engine) -> bool needs { std.sys.Fs, std.sys.C
             continue
         }
         if e.procs[i].reason == "exited" && !unread && e.procs[i].waiters.len() > 0 { tell_waiters(mut e, i) }
-        if state == ballast.host.ScopeState.Populated && now >= e.procs[i].stop_by && !e.procs[i].killed {
-            ballast.host.put("${ballast.host.CGROUP_ROOT}$scope/cgroup.kill", "1") ?? ()
+        if state == ballast.host.ScopeState.Populated && now >= e.procs[i].stop_by && (grouped || !e.procs[i].killed) {
+            if grouped {
+                ballast.host.signal_group(scope, e.procs[i].seen, SIGKILL)
+            } else {
+                ballast.host.put("${ballast.host.CGROUP_ROOT}$scope/cgroup.kill", "1") ?? ()
+            }
+            if !e.procs[i].killed { e.procs[i].backoff = 250000 }
             e.procs[i].killed = true
-            e.procs[i].backoff = 250000
         }
         e.procs[i].look_at = now + e.procs[i].backoff
         if e.procs[i].backoff < 50000000 { e.procs[i].backoff *= 2 }
@@ -1316,7 +1444,7 @@ pub fn Engine.look_at_stops(mut e: Engine) -> bool needs { std.sys.Fs, std.sys.C
     any
 }
 
-pub fn Engine.expire(mut e: Engine) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+pub fn Engine.expire(mut e: Engine) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin } {
     let now = std.sys.Clock.now()
     let any = false
     let expired = e.core.expire_holds(now)
@@ -1335,7 +1463,7 @@ pub fn Engine.expire(mut e: Engine) -> bool needs { std.sys.Fs, std.sys.Clock, s
 }
 
 /// Refuses new work for good and stops every workload; reservations stay in the journal.
-pub fn Engine.shut_down(mut e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+pub fn Engine.shut_down(mut e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin } {
     e.core.draining = true
     e.closed = true
     e.leaving = true
@@ -1354,7 +1482,7 @@ pub fn Engine.is_down(e: Engine, now: u64) -> bool {
 }
 
 /// The leases whose workload has ended by itself without a record of it so far.
-pub fn Engine.unnoticed(e: Engine) -> Vec<u64> needs { std.sys.Fs } {
+pub fn Engine.unnoticed(e: Engine) -> Vec<u64> needs { std.sys.Fs, ballast.host.DynLib, ballast.host.Darwin } {
     let over: Vec<u64> = []
     for i in 0..e.procs.len() {
         if e.procs[i].reason.len() == 0 && has_exited(e, i) { over.push(e.procs[i].lease) }
@@ -1362,7 +1490,7 @@ pub fn Engine.unnoticed(e: Engine) -> Vec<u64> needs { std.sys.Fs } {
     over
 }
 
-pub fn Engine.watch_processes(mut e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+pub fn Engine.watch_processes(mut e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin } {
     for lease in e.unnoticed() { e.begin_stop(lease, "exited", "", "", "") }
 }
 
@@ -1449,11 +1577,11 @@ priv fn awaits_status(e: Engine, at: u64, now: u64) -> bool {
     p.reason == "exited" && p.ours && p.exit is .None && now < p.reap_by
 }
 
-priv fn has_exited(e: Engine, at: u64) -> bool needs { std.sys.Fs } {
-    !e.is_fake() && (ballast.host.scope_state(e.procs[at].scope) ?? ballast.host.ScopeState.Populated) != ballast.host.ScopeState.Populated
+priv fn has_exited(e: Engine, at: u64) -> bool needs { std.sys.Fs, ballast.host.DynLib, ballast.host.Darwin } {
+    !e.is_fake() && (state_of(e, at) ?? ballast.host.ScopeState.Populated) != ballast.host.ScopeState.Populated
 }
 
-pub fn Engine.release_lease(mut e: Engine, name: str, owner: str, wait: bool, conn: u64) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Problem } {
+pub fn Engine.release_lease(mut e: Engine, name: str, owner: str, wait: bool, conn: u64) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin } fails { Problem } {
     let .Some(id) = ballast.text.parse_id(name, "lease-") else { fail problem(404, "unknown_lease", name) }
     if evicted_problem(e, id, owner, std.sys.Clock.now()) is .Some(p) { fail p }
     for i in 0..e.endings.len() {
@@ -1499,7 +1627,7 @@ pub fn Engine.renew_hold(mut e: Engine, name: str, owner: str, ttl: Option<u64>)
     Reply { status: 200, body: (move j).done() }
 }
 
-pub fn Engine.attribute_hold(mut e: Engine, name: str, owner: str, cgroup: Option<str>, pid: Option<u32>) -> Reply needs { std.sys.Fs, std.sys.Clock, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } fails { Problem } {
+pub fn Engine.attribute_hold(mut e: Engine, name: str, owner: str, cgroup: Option<str>, pid: Option<u32>) -> Reply needs { std.sys.Fs, std.sys.Clock, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin, std.sys.Process } fails { Problem } {
     let id = ballast.text.parse_id(name, "rsv-") ?? 0
     let target = resolve(cgroup, pid)?
     e.refuse_overlap(target, id)?
@@ -1556,7 +1684,7 @@ pub fn Engine.release_hold(mut e: Engine, name: str, owner: str) -> Reply needs 
     Reply { status: 200, body: (move j).done() }
 }
 
-pub fn Engine.drain(mut e: Engine, conn: u64, close: bool, approved: Option<Vec<str>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Problem } {
+pub fn Engine.drain(mut e: Engine, conn: u64, close: bool, approved: Option<Vec<str>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin } fails { Problem } {
     if e.leaving { fail e.refused(.Draining, "", "") }
     if approved is .Some(names) {
         let extra: Vec<str> = []
@@ -1643,4 +1771,12 @@ test "only an exit code of 0 is a completion" {
     assert outcome_of("start_failed", .None) == "failed"
     for reason in ["evicted", "drain"] { assert outcome_of(reason, .None) == "evicted" }
     for reason in ["owner", "expired", "recovered", "shutdown"] { assert outcome_of(reason, .None) == "stopped" }
+}
+
+test "the rate of swapping needs two readings a second apart" {
+    let first = SwapRate {}.next(5 * SECOND, 1048576000)
+    assert first.rate == 0 && first.at == 5 * SECOND
+    assert first.next(5 * SECOND + 1, 2097152000).written == 1048576000
+    assert first.next(7 * SECOND, 1048576000 + 419430400).rate == 209715200
+    assert first.next(7 * SECOND, 5).rate == 0
 }
