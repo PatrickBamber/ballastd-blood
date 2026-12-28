@@ -13,6 +13,7 @@ priv fn spaces(a: u32, b: u32) -> i64 needs { Kinship } {
 
 pub fn share_memory(a: u32, b: u32) -> bool needs { Kinship } {
     if a == b { return true }
+    if std.os.target() is .Windows { return false }
     let order = spaces(a, b)
     if order < 0 { spaces(a, a) != 0 } else { order == 0 }
 }

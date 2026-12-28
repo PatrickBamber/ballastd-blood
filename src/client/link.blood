@@ -5,7 +5,8 @@ const PAIRING: str = "link pairing needs mutual TLS with keys kept by the daemon
 pub struct Link { name: str, host: str, port: u16 }
 
 priv fn config_dir() -> str needs { std.sys.Env } fails { Trouble } {
-    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(x) && x.starts_with("/") { return "$x/ballastd-blood" }
+    if ballast.host.is_windows() && std.sys.Env.var("XDG_CONFIG_HOME") is .None && std.sys.Env.var("APPDATA") is .Some(x) && ballast.host.is_absolute(x) { return "$x/ballastd-blood" }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(x) && ballast.host.is_absolute(x) { return "$x/ballastd-blood" }
     if std.sys.Env.var("HOME") is .Some(x) && x.starts_with("/") { return "$x/.config/ballastd-blood" }
     fail invalid("set HOME or XDG_CONFIG_HOME, or give --directory")
 }

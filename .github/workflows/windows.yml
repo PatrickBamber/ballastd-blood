@@ -1,0 +1,118 @@
+name: Windows
+
+on:
+  push:
+    branches: [main, feat/peo185-windows-v030]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.25"
+  BLOOD_SHA256: "5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914"
+
+jobs:
+  windows:
+    name: Windows check, tests, build and behaviour
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Keep line endings
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $archive = "blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+          $download = Join-Path $env:RUNNER_TEMP $archive
+          Invoke-WebRequest "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/$archive" -OutFile $download
+          $hash = (Get-FileHash $download -Algorithm SHA256).Hash
+          if ($hash -ne $env:BLOOD_SHA256) { throw "SHA256 mismatch: $hash" }
+          $toolchain = Join-Path $env:RUNNER_TEMP "blood"
+          Expand-Archive $download -DestinationPath $toolchain
+          Join-Path $toolchain "bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          & (Join-Path $toolchain "bin\blood.exe") --version
+
+      - name: Use the installed LLVM
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $clang = Join-Path $env:ProgramFiles "LLVM\bin\clang.exe"
+          & $clang --version
+          "BLOOD_CC=$clang" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Set up the MSVC environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+          $vcvars = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find VC\Auxiliary\Build\vcvars64.bat | Select-Object -First 1
+          if (-not $vcvars) { throw "vcvars64.bat not found" }
+          $script = Join-Path $env:RUNNER_TEMP "msvc-env.cmd"
+          Set-Content $script "@call `"$vcvars`" >nul || exit /b 1`r`n@set" -Encoding ascii
+          $lines = & cmd.exe /d /c $script
+          foreach ($name in "LIB", "INCLUDE") {
+            $line = $lines | Where-Object { $_ -like "$name=*" } | Select-Object -First 1
+            if (-not $line) { throw "$name is not set by vcvars64.bat" }
+            $line | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+      - name: Fetch locked packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          blood pkg fetch
+
+      - name: Check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          blood check
+
+      - name: Unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          blood test 2>&1 | Tee-Object -FilePath unit.log
+          if (-not (Select-String -Path unit.log -CaseSensitive -Quiet -Pattern '^ok listed=[0-9]+ picked=[0-9]+ executed=[0-9]+ passed=[1-9][0-9]* failed=0 skipped=0 refused=0$')) { throw "unit tests did not report a clean summary" }
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force build | Out-Null
+          blood build ballast.main -o build/ballastd-blood.exe
+          ./build/ballastd-blood.exe --version
+          (Get-FileHash build/ballastd-blood.exe -Algorithm SHA256).Hash
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path build/ballastd-blood.exe).Path)
+          $header = [System.BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [System.BitConverter]::ToUInt16($bytes, $header + 4)
+          if ($machine -ne 0x8664) { throw ("PE machine is 0x{0:X4}, not AMD64" -f $machine) }
+          "PE machine AMD64"
+
+      - name: Windows behaviour tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tests/windows_behaviour.py
