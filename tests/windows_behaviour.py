@@ -416,6 +416,36 @@ def breakaway_refused():
         assert said == 5, said
 
 
+def console_bystander_survives():
+    with scratch() as files, Daemon([program("--pids", str(files / "pids"), "--marker", str(files / "marker"), grace=20.0)]) as d:
+        got = acquire(d)
+        with tree(files / "pids") as watched:
+            code = f"import ctypes, time; k = ctypes.windll.kernel32; k.FreeConsole(); print(k.AttachConsole({watched[0].pid}), flush=True); time.sleep(600)"
+            other = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, creationflags=subprocess.DETACHED_PROCESS)
+            try:
+                assert other.stdout.readline().strip() == b"1"
+                release(d, got)
+                all_gone(watched)
+                assert read_json(files / "marker") == "break"
+                time.sleep(0.5)
+                assert other.poll() is None, f"a bystander on the console ended with {other.returncode}"
+            finally:
+                other.kill()
+                other.communicate()
+
+
+def relative_search_path_refused():
+    for path in (".", "C:.", "", f"{os.environ['SystemRoot']};."):
+        d = Daemon([workload("small", ["local-copy.exe", "--version"], env={"PATH": path})])
+        try:
+            shutil.copyfile(BLOOD, d.home / "local-copy.exe")
+            d.start()
+            got = d.call("POST", "/leases", {"workload": "small", "owner": "a"})
+            assert got[0] == 502 and got[1]["error"]["code"] == "start_failed", (path, got)
+        finally:
+            d.close()
+
+
 def journal_compacts():
     with Daemon() as d:
         hold = expect(d, 201, "POST", "/reservations", {"size": "64MiB", "owner": "a", "label": "x" * 200})["reservation"]["reservation_id"]
@@ -524,6 +554,8 @@ TESTS = [
     cgroup_target_refused,
     second_daemon_refused,
     breakaway_refused,
+    console_bystander_survives,
+    relative_search_path_refused,
     journal_compacts,
     pid_attribution,
     mcp_does_not_block,

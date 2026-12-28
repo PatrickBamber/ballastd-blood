@@ -379,14 +379,27 @@ priv fn value_of(env: Vec<str>, key: str) -> str {
     ""
 }
 
+/// The directories of a PATH, each with a drive. Any other one would depend on the current directory or name another machine.
+priv fn search_path(from: str) -> Option<str> {
+    let out = ""
+    for part in from.split(";") {
+        if part.len() == 0 { continue }
+        if !is_drive_path(part) { return .None }
+        if out.len() > 0 { out.push(";") }
+        out.push(part)
+    }
+    if out.len() > 0 { .Some(out) } else { .None }
+}
+
 /// An absolute path as it is, or a plain name looked up in the PATH of the workload. The directories that Windows would
 /// search by itself, such as the current one, are not used. A batch file would parse its arguments again and is refused.
 priv fn program_path(name: str, env: Vec<str>, path: str) -> str needs { Win32 } fails { std.sys.IoError } {
     let found = name.clone()
     if !is_drive_path(name) {
         if !is_plain_name(name) { fail std.sys.io(.Invalid, path) }
+        let within = search_path(value_of(env, "PATH")) ?? fail std.sys.io(.Invalid, path)
         let room = units(32768)
-        let n = Win32.find(std.sys.utf8_to_utf16_nul(value_of(env, "PATH")), std.sys.utf8_to_utf16_nul(name), std.sys.utf8_to_utf16_nul(".exe"), 32768, mut room, 0)
+        let n = Win32.find(std.sys.utf8_to_utf16_nul(within), std.sys.utf8_to_utf16_nul(name), std.sys.utf8_to_utf16_nul(".exe"), 32768, mut room, 0)
         found = text_of_units(room, n, path)?
         if !is_drive_path(found) { fail std.sys.io(.Invalid, path) }
     }
@@ -526,14 +539,14 @@ pub layer WindowsFs: std.sys.Fs needs { std.sys.Fs, Win32 } {
     ..
 }
 
-/// `enter --break PID`: sends CTRL_BREAK to every process on the console of PID, this one included.
+/// `enter --break PID`: sends CTRL_BREAK to the process group that PID leads. Another process on its console gets nothing.
 pub fn send_break(args: Vec<str>) -> u8 needs { Win32 } {
     if args.len() != 3 || args[1] != "--break" { return 127 }
     let pid = std.num.parse_u32(args[2]) ?? return 127
     if pid == 0 { return 127 }
     let _ = Win32.leave_console()
     if Win32.join_console(pid) == 0 { return 1 }
-    if Win32.raise(1, 0) == 0 { return 1 }
+    if Win32.raise(1, pid) == 0 { return 1 }
     0
 }
 
@@ -545,6 +558,11 @@ test "only a path with a drive is absolute on Windows" {
 test "a program is a plain name or a path with a drive" {
     assert is_plain_name("ping.exe") && is_plain_name("a b")
     for bad in ["", "..\\a", "a/b", "C:a", "a\nb"] { assert !is_plain_name(bad) }
+}
+
+test "a search path has only directories with a drive" {
+    assert search_path("C:\\a;;D:/b;") == .Some("C:\\a;D:/b")
+    for bad in ["", ";", ".", "C:.", "C:", "\\a", "\\\\host\\share", "C:\\a;.", "C:\\a;b"] { assert search_path(bad) is .None }
 }
 
 test "a scope path is cut at its file" {
