@@ -29,6 +29,7 @@ rule "no keys or tokens" 'gh[pousr]_[A-Za-z0-9]{20,}|github_pa[t]_[A-Za-z0-9_]{2
 
 raw_data='\.(csv|tsv|jsonl|ndjson|parquet)$'
 email='[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
+file_extension='\.(txt|md|json|jsonl|ndjson|csv|tsv|parquet|log|yml|yaml|toml|xml|html|pdf|png|svg|sh|py|rs|patch|diff|eml|bak)$'
 noreply='22056888+PatrickBamber@users.noreply.github.com'
 merger='noreply@github.com'
 
@@ -78,6 +79,15 @@ other_emails() {
       if (a ~ /^user@[0-9]+\.service$/) next
       print
     }' "$1"
+}
+
+path_email_numbers() {
+  local rc=0
+  grep -a -n -o -E -e "$email" "$1" > "$tmp/raw" || rc=$?
+  [ "$rc" -le 1 ] || die "grep failed"
+  sed -E "s/$file_extension//" "$tmp/raw" > "$tmp/addresses" || die "sed failed"
+  other_emails "$tmp/addresses" > "$tmp/emails" || die "awk failed"
+  cut -d: -f1 "$tmp/emails" | sort -u > "$tmp/numbers" || die "cut failed"
 }
 
 blob_findings() {
@@ -183,6 +193,9 @@ scan_history() {
   cut -d: -f1 "$tmp/emails" | sort -u > "$tmp/numbers" || die "cut failed"
   awk 'FILENAME == ARGV[1] { want[$1]; next } FNR in want' "$tmp/numbers" "$tmp/message_index" > "$tmp/where" || die "awk failed"
   text_findings "$label"
+  path_email_numbers "$tmp/paths"
+  awk 'FILENAME == ARGV[1] { want[$1]; next } FNR in want' "$tmp/numbers" "$tmp/path_index" > "$tmp/where" || die "awk failed"
+  while read -r id path; do found "$label" "path name in commit $id $(shown "$path")"; done < "$tmp/where"
 
   echo "History scanned: $commits commits, ${#blobs[@]} blobs"
   if [ "$fail" = 0 ]; then echo "PASS history is clean"; fi
@@ -221,14 +234,31 @@ for i in "${!patterns[@]}"; do
 done
 
 hit=0
+tracked=()
 git ls-files -z > "$tmp/files" || die "git ls-files failed"
 while IFS= read -r -d '' path; do
+  tracked+=("$path")
   rc=0
   printf '%s\n' "$path" | grep -q -a -i -E -e "$raw_data" || rc=$?
   [ "$rc" -le 1 ] || die "grep failed"
   [ "$rc" = 1 ] || found "raw benchmark data tracked" "$(place "$path")"
 done < "$tmp/files"
 [ "$hit" = 1 ] || echo "PASS no raw benchmark data"
+
+hit=0
+label="no email addresses in tracked path names"
+git -c core.quotePath=false ls-files > "$tmp/paths" || die "git ls-files failed"
+path_email_numbers "$tmp/paths"
+rc=0
+grep -a -n -i -E -e "${patterns[0]}" "$tmp/paths" > "$tmp/matched" || rc=$?
+[ "$rc" -le 1 ] || die "grep failed"
+cut -d: -f1 "$tmp/matched" >> "$tmp/numbers" || die "cut failed"
+sort -u "$tmp/numbers" > "$tmp/where" || die "sort failed"
+while read -r line; do
+  where=$(place "${tracked[line - 1]}") || die "cannot locate a finding"
+  found "$label" "$where"
+done < "$tmp/where"
+[ "$hit" = 1 ] || echo "PASS $label"
 
 for f in LICENSE NOTICE CONTRIBUTING.md; do
   if [ -f "$f" ]; then echo "PASS present $f"; else echo "FAIL missing $f"; fail=1; fi
