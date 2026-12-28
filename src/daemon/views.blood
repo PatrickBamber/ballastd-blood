@@ -409,7 +409,15 @@ pub fn Engine.status_text(e: Engine, now: u64) -> str {
     j.key("inconsistent")
     if e.journal.broken { j.text("the journal could not be written") } else { j.null() }
     j.key("psi")
-    if ballast.host.is_macos() && !e.is_fake() { write_strain(mut j, e) } else { write_psi(mut j, e) }
+    if e.is_fake() {
+        write_psi(mut j, e)
+    } else if ballast.host.is_windows() {
+        write_no_pressure(mut j)
+    } else if ballast.host.is_macos() {
+        write_strain(mut j, e)
+    } else {
+        write_psi(mut j, e)
+    }
     j.key("recovery")
     j.open_list()
     for r in e.recovered { j.text(r) }
@@ -539,7 +547,7 @@ pub fn Engine.plan_reply(mut e: Engine, spec: u64) -> Reply needs { std.sys.Fs, 
     j.text(if short.len() > 0 { "infeasible: $short" } else if names.len() > 0 { "feasible, evicting $names" } else { "feasible" })
     let why = e.thrashing()
     j.key("thrashing")
-    if e.cfg.psi_guard { j.flag(why is .Some(_)) } else { j.null() }
+    if e.has_guard() { j.flag(why is .Some(_)) } else { j.null() }
     j.key("thrash_reason")
     j.maybe_text(why)
     j.key("observation_error")

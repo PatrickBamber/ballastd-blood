@@ -44,6 +44,18 @@ pub fn Engine.reap_jobs(mut e: Engine) needs { std.sys.Fs } {
     }
 }
 
+/// Whether memory pressure can stop an admission. Windows has no figure for it.
+pub fn Engine.has_guard(e: Engine) -> bool {
+    e.cfg.psi_guard && (e.is_fake() || !ballast.host.is_windows())
+}
+
+priv fn write_no_pressure(mut j: ballast.text.Json) {
+    j.open()
+    j.raw("\"enabled\":false,\"thrashing\":null,\"reason\":\"Windows has no figure for memory pressure\"")
+    j.raw("\"some_avg10\":null,\"full_avg10\":null,\"some_limit\":null,\"full_limit\":null,\"level\":null,\"available_percent\":null,\"errors\":[]")
+    j.close()
+}
+
 test "a launch names each part once and refuses a NUL" {
     let count: u64 = 2
     assert launch_text("C:\\x", ["a.exe", "b c"], ["K=v"]) == .Some("C:\\x\0$count\0a.exe\0b c\0K=v")

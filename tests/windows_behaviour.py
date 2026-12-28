@@ -176,6 +176,18 @@ def memory_totals():
         assert got[0] == 409 and got[1]["error"]["code"] == "insufficient_memory", got
 
 
+def pressure_is_null():
+    with Daemon([program()]) as d:
+        reserve(d)
+        psi = status(d)["psi"]
+        assert psi["enabled"] is False and "Windows" in psi["reason"], psi
+        assert all(psi[k] is None for k in ("thrashing", "some_avg10", "full_avg10", "some_limit", "full_limit", "level", "available_percent")), psi
+        plan = expect(d, 200, "POST", "/plan", {"workload": "small"})
+        assert plan["thrashing"] is None, plan
+        got = cli(d, "status")
+        assert got.returncode == 0 and "psi: guard disabled" in got.stdout and "avg10" not in got.stdout, got
+
+
 def http_reserve_status_release():
     with Daemon() as d:
         hold = reserve(d)
@@ -536,6 +548,7 @@ TESTS = [
     non_loopback_host_refused,
     missing_token_refused,
     memory_totals,
+    pressure_is_null,
     http_reserve_status_release,
     cli_commands,
     cli_wrong_token,

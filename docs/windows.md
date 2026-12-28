@@ -32,7 +32,7 @@ engine and one set of proofs.
 | cgroup | An unnamed Job Object |
 | SIGTERM | CTRL_BREAK to the process group of the workload |
 | `cgroup.kill` | `TerminateJobObject` |
-| Pressure (PSI) | None. `psi_guard` has no effect |
+| Pressure (PSI) | None. `psi_guard` has no effect. `/status` shows the guard as disabled and its figures as null |
 | Unified GPU memory through NVML | Not measured. A pool of the kind `vram` fails its sweep |
 
 A probe that fails is an error. It never reads as 0.

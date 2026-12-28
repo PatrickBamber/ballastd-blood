@@ -513,7 +513,7 @@ priv fn Engine.strained(mut e: Engine) -> Option<str> needs { std.sys.Clock, std
 }
 
 pub fn Engine.thrashing(mut e: Engine) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ballast.host.DynLib, ballast.host.Darwin } {
-    if !e.cfg.psi_guard || e.is_fake() { return .None }
+    if !e.has_guard() || e.is_fake() { return .None }
     if ballast.host.is_macos() { return e.strained() }
     let p = ballast.host.read_pressure() ?? return .None
     let some = p.some_avg10
