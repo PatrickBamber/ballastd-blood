@@ -99,7 +99,7 @@ priv fn receive(mut c: Conn) needs { std.sys.Net } {
     if c.inbox.len() > MAX_HEAD + MAX_BODY + 65536 { c.gone = true }
 }
 
-priv fn serve_requests(mut s: Server, at: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } {
+priv fn serve_requests(mut s: Server, at: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin } {
     while !s.conns[at].parked && !s.conns[at].closing && !s.conns[at].gone && s.conns[at].inbox.len() > 0 {
         match parse_head(s.conns[at].inbox) {
             .More => return,
@@ -145,7 +145,7 @@ priv fn conn_at(s: Server, id: u64) -> Option<u64> {
     .None
 }
 
-priv fn deliver(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } {
+priv fn deliver(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin } {
     s.engine.settle_drains()
     while s.engine.answers.len() > 0 {
         let todo = std.mem.replace(mut s.engine.answers, [])
@@ -181,7 +181,7 @@ priv fn bury(mut s: Server, mut poll: std.sys.Poller, now: u64) needs { std.sys.
     }
 }
 
-pub fn run(mut s: Server, listener: i32, signals: std.sys.SignalWatcher, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, Reap } {
+pub fn run(mut s: Server, listener: i32, signals: std.sys.SignalWatcher, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, Reap, ballast.host.Darwin } {
     let ready: Vec<std.sys.PollEvent> = []
     while !s.stopping || !s.engine.is_down(std.sys.Clock.now()) {
         let now = std.sys.Clock.now()

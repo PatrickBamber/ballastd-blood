@@ -35,7 +35,7 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.
         }
         let self_path = std.sys.Process.self_path() ?? "/proc/self/exe"
         return provide { std.Unsafe } {
-            provide { ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.daemon.Reap } { ballast.daemon.serve(options, self_path) }
+            provide { ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin, ballast.daemon.Reap } { ballast.daemon.serve(options, self_path) }
         }
     }
     if verb == "--version" {

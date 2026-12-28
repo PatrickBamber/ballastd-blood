@@ -1,0 +1,265 @@
+namespace ballast.host
+
+/// `libproc` exists on macOS only, so its functions are looked up by name. A binary for Linux never asks for them.
+extern service Darwin {
+    @indirect fn info(fp: u64, pid: i32, flavor: i32, arg: u64, @ptr mut out: [u8], size: i32) -> i32;
+    @indirect fn list(fp: u64, group: i32, @ptr mut out: [u8], size: i32) -> i32;
+    @indirect fn usage(fp: u64, pid: i32, flavor: i32, @ptr mut out: [u8]) -> i32;
+    @indirect fn volume(fp: u64, path: std.ffi.CStr, @ptr mut out: [u8]) -> i32;
+    fn signal_group(group: i32, number: i32) -> i32 fails { std.os.Errno } = "killpg";
+    fn session(pid: i32) -> i32 = "getsid";
+}
+
+const EVERY_LIBRARY: u64 = 18446744073709551614
+const BSD_INFO: i32 = 3
+const BSD_INFO_SIZE: u64 = 136
+const RUSAGE_SIZE: u64 = 96
+const VOLUME_SIZE: u64 = 64
+const ZOMBIE: u32 = 5
+const CALLED_EXEC: u32 = 16384
+const GROUP_ROOT: str = "/ballast-pgrp/"
+
+/// One process. `born` is its start time in microseconds: with the pid it names one process for as long as the system runs.
+/// `fresh` says that it has called `exec`, which gave it a memory of its own. A forked child is not fresh until it does.
+@derive(Copy, Eq)
+pub struct Being {
+    pid: u32
+    parent: u32
+    group: u32
+    born: u64
+    zombie: bool
+    fresh: bool = false
+}
+
+/// `members` are the live ones. `proven` says that the group is the one that was started, not a later one with its id.
+pub struct Group {
+    members: Vec<Being>
+    proven: bool
+}
+
+priv fn zeros(size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..size { out.push(0) }
+    out
+}
+
+priv fn word(b: Vec<u8>, at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+priv fn long(b: Vec<u8>, at: u64) -> u64 {
+    word(b, at).to_u64() | (word(b, at + 4).to_u64() << 32)
+}
+
+priv fn being_in(b: Vec<u8>) -> Being {
+    Being {
+        pid: word(b, 12)
+        parent: word(b, 16)
+        group: word(b, 100)
+        born: long(b, 120) * 1000000 + long(b, 128)
+        zombie: word(b, 4) == ZOMBIE
+        fresh: word(b, 0) & CALLED_EXEC != 0
+    }
+}
+
+priv fn symbol(name: std.ffi.CStr) -> u64 needs { DynLib } fails { ProbeError } {
+    let found = DynLib.sym(EVERY_LIBRARY, name)
+    if found == 0 { fail ProbeError { detail: "this system has no libproc" } }
+    found
+}
+
+/// Nothing for a pid that is not in use and for a process of another user. Zombies are found as well.
+pub fn being(pid: u32) -> Option<Being> needs { DynLib, Darwin } fails { ProbeError } {
+    if pid == 0 || pid > 2147483647 { return .None }
+    let b = zeros(BSD_INFO_SIZE)
+    let got = Darwin.info(symbol(c"proc_pidinfo")?, pid.to_i32(), BSD_INFO, 1, mut b, BSD_INFO_SIZE.to_i32())
+    if got != BSD_INFO_SIZE.to_i32() { return .None }
+    .Some(being_in(b))
+}
+
+pub fn group_scope(pid: u32, born: u64) -> str {
+    "$GROUP_ROOT$pid-$born"
+}
+
+/// The group id and the start time of the first process that a scope of [[group_scope]] names.
+pub fn parse_group_scope(scope: str) -> Option<(u32, u64)> {
+    if !scope.starts_with(GROUP_ROOT) { return .None }
+    let parts = scope[GROUP_ROOT.len()..].clone().split("-")
+    if parts.len() != 2 { return .None }
+    let pid = std.num.parse_u32(parts[0]) ?? return .None
+    let born = std.num.parse_u64(parts[1]) ?? return .None
+    if pid < 2 || pid > 2147483647 || group_scope(pid, born) != scope { return .None }
+    .Some((pid, born))
+}
+
+priv fn is_there(group: u32) -> bool needs { Darwin } {
+    try {
+        let _ = Darwin.signal_group(group.to_i32(), 0)?
+        true
+    } catch {
+        std.os.Errno { code } => code != 3,
+    }
+}
+
+priv fn listed(group: u32) -> Vec<u32> needs { DynLib, Darwin } fails { ProbeError } {
+    let list = symbol(c"proc_listpgrppids")?
+    let room: u64 = 256
+    loop {
+        let b = zeros(room * 4)
+        let got = Darwin.list(list, group.to_i32(), mut b, (room * 4).to_i32())
+        if got < 0 { fail ProbeError { detail: "cannot list process group $group" } }
+        let found = got.to_u64()
+        if found < room {
+            let out: Vec<u32> = []
+            for i in 0..found {
+                if word(b, i * 4) > 0 { out.push(word(b, i * 4)) }
+            }
+            if out.len() == 0 && is_there(group) { fail ProbeError { detail: "process group $group exists, but it lists no member" } }
+            return out
+        }
+        if room > 1048576 { fail ProbeError { detail: "process group $group is too large" } }
+        room *= 4
+    }
+}
+
+/// Is this the group that was started? Its id is used again only after the group is empty, so one of these proves it: its
+/// first process is there with the recorded start time, dead or alive, or a member that was in the proven group still is.
+/// Another first process, or a member of another session, proves the opposite, and then nothing of the workload is left.
+pub fn judge(all: Vec<Being>, foreign: bool, id: u32, born: u64, seen: Vec<Being>) -> Group {
+    let live: Vec<Being> = []
+    for m in all {
+        if !m.zombie { live.push(m) }
+    }
+    for m in all {
+        if m.pid == id { return if m.born == born { Group { members: live, proven: true } } else { Group { members: [], proven: true } } }
+    }
+    if live.len() == 0 { return Group { members: live, proven: true } }
+    for m in live {
+        for s in seen {
+            if m.pid == s.pid && m.born == s.born { return Group { members: live, proven: true } }
+        }
+    }
+    if foreign { Group { members: [], proven: true } } else { Group { members: live, proven: false } }
+}
+
+pub fn look_at_group(scope: str, seen: Vec<Being>) -> Group needs { DynLib, Darwin } fails { ProbeError } {
+    let .Some(named) = parse_group_scope(scope) else { return Group { members: [], proven: true } }
+    let all: Vec<Being> = []
+    let foreign = false
+    for pid in listed(named.0)? {
+        let session = Darwin.session(pid.to_i32())
+        if being(pid)? is .Some(b) {
+            if b.group == named.0 { all.push(b) }
+        } else if session > 0 {
+            all.push(Being { pid, parent: 0, group: named.0, born: 0, zombie: false })
+        }
+        if session > 0 && session.to_u32() != named.0 { foreign = true }
+    }
+    judge(all, foreign, named.0, named.1, seen)
+}
+
+/// Sends a signal to a proven group only: an id that may belong to somebody else by now is left alone.
+pub fn signal_group(scope: str, seen: Vec<Being>, number: i32) needs { DynLib, Darwin } {
+    let .Some(named) = parse_group_scope(scope) else { return }
+    let group = look_at_group(scope, seen) ?? return
+    if group.proven && group.members.len() > 0 {
+        try { let _ = Darwin.signal_group(named.0.to_i32(), number)? } catch { _ => () }
+    }
+}
+
+/// The lower of the resident memory and the physical footprint. The first also counts clean pages of files, which macOS
+/// calls available, and the second also counts pages that the compressor holds. A figure that is too low only keeps more
+/// memory charged.
+pub fn own_memory(pid: u32) -> Option<u64> needs { DynLib, Darwin } fails { ProbeError } {
+    let b = zeros(RUSAGE_SIZE)
+    if Darwin.usage(symbol(c"proc_pid_rusage")?, pid.to_i32(), 0, mut b) != 0 { return .None }
+    let resident = long(b, 64)
+    let footprint = long(b, 72)
+    .Some(if resident < footprint { resident } else { footprint })
+}
+
+/// What the largest member holds. Processes that were forked share pages, and macOS counts those in each of them, so a
+/// sum could be more than the group really holds.
+pub fn group_memory(group: Group) -> u64 needs { DynLib, Darwin } fails { ProbeError } {
+    let top: u64 = 0
+    if !group.proven { return top }
+    for m in group.members {
+        let used = own_memory(m.pid)? ?? 0
+        if used > top { top = used }
+    }
+    top
+}
+
+/// A child shares the pages it got from its parent for as long as neither writes to them, and macOS has no figure that
+/// divides them. So a process and one that descends from it are one target, unless one of those in between, or the lower one
+/// itself, has called `exec`: nothing that it got from its parent is left then.
+pub fn shares_with_ancestor(low: u32, high: u32) -> bool needs { DynLib, Darwin } {
+    let at = low
+    for _ in 0..64 {
+        if at == high { return true }
+        if at < 2 { return false }
+        let found = being(at) ?? return true
+        let .Some(b) = found else { return false }
+        if b.fresh { return false }
+        at = b.parent
+    }
+    true
+}
+
+/// The bytes that a user may still write to the volume of the swap files.
+pub fn swap_room() -> u64 needs { DynLib, Darwin } fails { ProbeError } {
+    let b = zeros(VOLUME_SIZE)
+    let call = symbol(c"statvfs")?
+    if Darwin.volume(call, c"/System/Volumes/VM", mut b) != 0 && Darwin.volume(call, c"/", mut b) != 0 {
+        fail ProbeError { detail: "the volume of the swap files cannot be read" }
+    }
+    long(b, 8) * word(b, 24).to_u64()
+}
+
+priv fn one(pid: u32, born: u64, zombie: bool) -> Being {
+    Being { pid, parent: 1, group: 50, born, zombie }
+}
+
+test "a scope of a process group names one group" {
+    assert parse_group_scope(group_scope(50, 7)) == .Some((50, 7))
+    for text in ["", "/ballast-pgrp/", "/ballast-pgrp/50", "/ballast-pgrp/1-7", "/ballast-pgrp/0-7", "/ballast-pgrp/050-7", "/ballast-pgrp/50-7-1", "/ballast-pgrp/50-x", "/ballast-pgrp/2147483648-1", "/other/50-7"] {
+        assert parse_group_scope(text) is .None
+    }
+}
+
+test "a process group is proven by its first process or by a known member" {
+    let first = one(50, 7, false)
+    let child = one(51, 8, false)
+    let both = judge([first, child], false, 50, 7, [])
+    assert both.proven && both.members.len() == 2
+    let ended = judge([one(50, 7, true), child], false, 50, 7, [])
+    assert ended.proven && ended.members.len() == 1
+    let known = judge([child, one(52, 9, false)], false, 50, 7, [child])
+    assert known.proven && known.members.len() == 2
+    let empty = judge([one(50, 7, true)], false, 50, 7, [])
+    assert empty.proven && empty.members.len() == 0
+}
+
+test "a process group that reuses an id is not the workload" {
+    let later = judge([one(50, 99, false), one(51, 100, false)], false, 50, 7, [])
+    assert later.proven && later.members.len() == 0
+    let foreign = judge([one(51, 100, false)], true, 50, 7, [])
+    assert foreign.proven && foreign.members.len() == 0
+    let unknown = judge([one(51, 100, false)], false, 50, 7, [one(51, 8, false)])
+    assert !unknown.proven && unknown.members.len() == 1
+}
+
+test "the facts of a process are read from where macOS puts them" {
+    let b = zeros(BSD_INFO_SIZE)
+    b[4] = 5
+    b[12] = 57
+    b[13] = 48
+    b[16] = 1
+    b[100] = 7
+    b[120] = 2
+    b[128] = 3
+    assert being_in(b) == Being { pid: 12345, parent: 1, group: 7, born: 2000003, zombie: true }
+    b[0] = 16
+    b[1] = 64
+    assert being_in(b).fresh
+}

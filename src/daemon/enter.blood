@@ -1,12 +1,42 @@
 namespace ballast.daemon
 
+/// `fcntl` takes its third argument as a variadic one. Linux passes that like any other. Apple's arm64 passes it on the stack
+/// and never in a register, so `dup_from_stack` fills the six registers that are left: what follows is where C puts it.
 extern service EnterSys {
     fn dup_from(fd: i32, cmd: i32, least: i32) -> i32 = "fcntl";
+    fn dup_from_stack(fd: i32, cmd: i32, r2: i64, r3: i64, r4: i64, r5: i64, r6: i64, r7: i64, least: i64) -> i32 = "fcntl";
     fn dup_onto(from: i32, to: i32) -> i32 = "dup2";
     fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open";
 }
 
-const F_DUPFD_CLOEXEC: i32 = 1030
+/// Given instead of a cgroup file on macOS: the helper waits until the daemon has written down who it is.
+pub const GATE: str = "-"
+
+priv fn dupfd_cloexec() -> i32 {
+    if ballast.host.is_macos() { 67 } else { 1030 }
+}
+
+/// A copy of `fd` at the lowest free number from `least` on that closes at `exec`.
+priv fn copy_above(fd: i32, least: i32) -> i32 needs { EnterSys } {
+    if ballast.host.is_macos() && std.os.host_cpu() == std.os.CpuArch.Aarch64 {
+        return EnterSys.dup_from_stack(fd, dupfd_cloexec(), 0, 0, 0, 0, 0, 0, least.to_i64())
+    }
+    EnterSys.dup_from(fd, dupfd_cloexec(), least)
+}
+
+/// `O_WRONLY | O_CLOEXEC` on Linux. On macOS the file becomes standard input as well, so there it is `O_RDWR`.
+priv fn null_flags() -> i32 {
+    if ballast.host.is_macos() { 16777218 } else { 524289 }
+}
+
+/// One byte opens the gate. The end of the file means that the daemon is gone.
+priv fn is_opened() -> bool needs { std.sys.Fs } {
+    let gate = std.os.from_raw(0)
+    let got = std.bytes.Bytes.with_capacity(1)
+    let count = std.sys.Fs.read_some(gate, mut got) ?? 0
+    let _ = std.os.into_raw(move gate)
+    count == 1
+}
 
 priv fn say(fd: i32, text: str) needs { std.sys.Fs } {
     let f = std.os.from_raw(fd)
@@ -15,21 +45,26 @@ priv fn say(fd: i32, text: str) needs { std.sys.Fs } {
 }
 
 pub fn enter(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys, EnterSys } {
-    let report = EnterSys.dup_from(1, F_DUPFD_CLOEXEC, 3)
-    let null = EnterSys.open(c"/dev/null", 524289)
+    let report = copy_above(1, 3)
+    let null = EnterSys.open(c"/dev/null", null_flags())
     if report < 0 || null < 0 { return 127 }
     let _ = EnterSys.dup_onto(null, 1)
     if args.len() < 4 || args[2] != "--" {
         say(report, "usage")
         return 127
     }
-    try {
-        ballast.host.put(args[1], "0")?
-    } catch {
-        ballast.host.ProbeError { .. } => {
-            say(report, "scope")
-            return 127
-        },
+    if args[1] == GATE {
+        if !is_opened() { return 127 }
+        let _ = EnterSys.dup_onto(null, 0)
+    } else {
+        try {
+            ballast.host.put(args[1], "0")?
+        } catch {
+            ballast.host.ProbeError { .. } => {
+                say(report, "scope")
+                return 127
+            },
+        }
     }
     let argv: Vec<str> = []
     for i in 3..args.len() { argv.push(args[i].clone()) }
@@ -43,4 +78,14 @@ pub fn enter(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Proc
     }
     say(report, "exec")
     127
+}
+
+test "a copied descriptor has the number that was asked for and closes at exec" {
+    provide { EnterSys } {
+        for least in [57i32, 91, 58] {
+            let fd = copy_above(1, least)
+            assert fd >= least && fd < least + 30
+            assert EnterSys.dup_from(fd, 1, 0) == 1
+        }
+    }
 }
