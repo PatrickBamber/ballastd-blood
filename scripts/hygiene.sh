@@ -1,6 +1,7 @@
 #!/bin/bash
 # Repository hygiene for CI and for the pre-publish audit.
 # Scans every tracked file, binary files included, and checks licence, notices and commit identity.
+# GitHub commits a merge made on its site as noreply@github.com. That address may commit, but not be an author.
 # Each pattern uses a bracket expression so that this script does not match itself.
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)" || exit 2
@@ -29,6 +30,7 @@ if grep -qi "was MI[T]\|previously MI[T]" LICENSE NOTICE; then echo "FAIL licenc
 if grep -qi "by invitation" CONTRIBUTING.md 2>/dev/null; then echo "PASS CONTRIBUTING: pull requests by invitation"; else echo "FAIL CONTRIBUTING lacks the invitation rule"; fail=1; fi
 
 noreply='22056888+PatrickBamber@users.noreply.github.com'
-bad=$(git log --all --format='%ae%n%ce' | sort -u | grep -v -x "$noreply" || true)
+merger='noreply@github.com'
+bad=$( { git log --all --format='%ae' | grep -v -x -F "$noreply"; git log --all --format='%ce' | grep -v -x -F -e "$noreply" -e "$merger"; } | sort -u)
 if [ -n "$bad" ]; then echo "FAIL commit identity"; echo "$bad"; fail=1; else echo "PASS commit author and committer use the GitHub noreply address"; fi
 exit $fail
