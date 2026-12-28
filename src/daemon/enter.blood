@@ -81,6 +81,7 @@ pub fn enter(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Proc
 }
 
 test "a copied descriptor has the number that was asked for and closes at exec" {
+    if std.os.target() is .Windows { return }
     provide { EnterSys } {
         for least in [57i32, 91, 58] {
             let fd = copy_above(1, least)

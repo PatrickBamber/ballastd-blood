@@ -9,7 +9,7 @@ pub struct ServeOptions {
 priv fn directory_of(path: str) -> str {
     let cut: Option<u64> = .None
     for i in 0..path.len() {
-        if path.byte(i) == '/' { cut = .Some(i) }
+        if path.byte(i) == '/' || (ballast.host.is_windows() && path.byte(i) == '\\') { cut = .Some(i) }
     }
     if cut is .Some(i) { if i == 0 { "/" } else { path[..i].clone() } } else { "." }
 }
@@ -28,7 +28,7 @@ priv fn load(options: ServeOptions) -> Config needs { std.sys.Fs } fails { Confi
     let cfg = parse_config(text)?
     if options.port is .Some(p) { cfg.port = p }
     if options.fake { cfg.driver = "fake" }
-    if !cfg.state_dir.starts_with("/") { cfg.state_dir = "${directory_of(options.config)}/${cfg.state_dir}" }
+    if !ballast.host.is_absolute(cfg.state_dir) { cfg.state_dir = "${directory_of(options.config)}/${cfg.state_dir}" }
     if cfg.host != "127.0.0.1" && cfg.host != "localhost" {
         fail ConfigError { message: "api.host must be 127.0.0.1: this daemon has no transport encryption, put a tunnel in front of it" }
     }
@@ -39,7 +39,7 @@ priv fn kernel_name() -> str needs { std.sys.Fs, std.sys.Process } {
     if ballast.host.is_macos() { return ballast.host.mac_name() }
     let release = (ballast.host.slurp("/proc/sys/kernel/osrelease") ?? "").trim()
     let arch = (ballast.host.slurp("/proc/sys/kernel/arch") ?? "").trim()
-    "Linux $release ($arch)"
+    "${if ballast.host.is_windows() { "Windows" } else { "Linux" }} $release ($arch)"
 }
 
 priv fn build(cfg: Config, self_path: str) -> Engine needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin } fails { StoreError, ballast.host.ProbeError } {
@@ -63,7 +63,7 @@ priv fn build(cfg: Config, self_path: str) -> Engine needs { std.sys.Fs, std.sys
 /// start with, and a thread that does not block SIGTERM lets it kill the daemon.
 pub fn serve(options: ServeOptions, self_path: str) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, Reap, ballast.host.Darwin } {
     try {
-        let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+        let signals = std.sys.Signals.open(if ballast.host.is_windows() { [std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Quit] } else { [std.sys.Signal.Int, std.sys.Signal.Term] })?
         defer close_signals(move signals)
         let cfg = load(options)?
         let tokens = Tokens { read: token_list("BALLASTD_READ_TOKEN")?, mutate: token_list("BALLASTD_MUTATE_TOKEN")? }

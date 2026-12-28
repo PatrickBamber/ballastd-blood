@@ -1,0 +1,576 @@
+namespace ballast.host
+
+shareable extern service Win32 {
+    fn last_error() -> u32 = "GetLastError";
+    fn close(handle: u64) -> i32 = "CloseHandle";
+    fn memory(@ptr mut status: [u64]) -> i32 = "GlobalMemoryStatusEx";
+    fn performance(@ptr mut info: [u64], size: u32) -> i32 = "K32GetPerformanceInfo";
+    fn system_info(class: i32, @ptr mut into: [u64], size: u32, mut needed: u32) -> i32 = "NtQuerySystemInformation";
+    fn version(@ptr mut info: [u32]) -> i32 = "RtlGetVersion";
+    fn windows_directory(@ptr mut into: [u16], size: u32) -> u32 = "GetSystemWindowsDirectoryW";
+    fn own_path(module: u64, @ptr mut into: [u16], size: u32) -> u32 = "GetModuleFileNameW";
+    fn find(@ptr path: [u16], @ptr name: [u16], @ptr extension: [u16], size: u32, @ptr mut into: [u16], part: u64) -> u32 = "SearchPathW";
+    fn create_job(attributes: u64, name: u64) -> u64 = "CreateJobObjectW";
+    fn limit_job(job: u64, class: i32, @ptr info: [u64], size: u32) -> i32 = "SetInformationJobObject";
+    fn query_job(job: u64, class: i32, @ptr mut info: [u64], size: u32, returned: u64) -> i32 = "QueryInformationJobObject";
+    fn end_job(job: u64, code: u32) -> i32 = "TerminateJobObject";
+    fn in_job(process: u64, job: u64, mut found: i32) -> i32 = "IsProcessInJob";
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    fn times(process: u64, mut created: u64, mut ended: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes";
+    fn process_memory(process: u64, @ptr mut counters: [u64], size: u32) -> i32 = "K32GetProcessMemoryInfo";
+    fn wait(handle: u64, millis: u32) -> u32 = "WaitForSingleObject";
+    fn exit_code(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess";
+    fn open_file(@ptr name: [u16], access: u32, share: u32, @ptr security: [u64], how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn allocate(flags: u32, size: u64) -> u64 = "LocalAlloc";
+    fn free(memory: u64) -> u64 = "LocalFree";
+    fn start_list(list: u64, count: u32, flags: u32, mut size: u64) -> i32 = "InitializeProcThreadAttributeList";
+    fn add_to_list(list: u64, flags: u32, attribute: u64, @ptr value: [u64], size: u64, previous: u64, returned: u64) -> i32 = "UpdateProcThreadAttribute";
+    fn end_list(list: u64) = "DeleteProcThreadAttributeList";
+    fn create(@ptr program: [u16], @ptr mut line: [u16], process: u64, thread: u64, inherit: i32, flags: u32, @ptr env: [u16], @ptr cwd: Option<[u16]>, @ptr startup: [u64], @ptr mut made: [u64]) -> i32 = "CreateProcessW";
+    fn standard(which: u32) -> u64 = "GetStdHandle";
+    fn peek(pipe: u64, into: u64, size: u32, read: u64, mut waiting: u32, left: u64) -> i32 = "PeekNamedPipe";
+    fn leave_console() -> i32 = "FreeConsole";
+    fn join_console(pid: u32) -> i32 = "AttachConsole";
+    fn raise(event: u32, group: u32) -> i32 = "GenerateConsoleCtrlEvent";
+}
+
+const PROC: str = "/proc/"
+const CGROUPS: str = "/sys/fs/cgroup/"
+const INVALID_HANDLE: u64 = 18446744073709551615
+const KILL_ON_JOB_CLOSE: u64 = 8192
+const QUERY_AND_WAIT: u32 = 1052672
+const NO_SUCH_PROCESS: u32 = 87
+const MORE_DATA: u32 = 234
+const LENGTH_MISMATCH: i32 = -1073741820
+const LAUNCH_FLAGS: u32 = 134743552
+const JOB_LIST: u64 = 131085
+const HANDLE_LIST: u64 = 131074
+const MOST_PIDS: u64 = 65536
+const STANDARD_INPUT: u32 = 4294967286
+
+/// A workload scope on Windows: an unnamed job that ends its processes when the last handle to it closes. Only this
+/// process has a handle, and no child inherits it, so the workloads end with the daemon however it ends.
+/// The handle of the first process stays open as long as the job does, so its pid cannot be given to another process.
+struct JobScope {
+    path: str
+    job: u64
+    process: u64 = 0
+    pid: u32 = 0
+    ticks: u64 = 0
+}
+
+struct JobTable { scopes: Vec<JobScope> = [] }
+
+pub fn is_windows() -> bool {
+    std.os.target() is .Windows
+}
+
+/// True for `C:\dir` and `C:/dir`. Paths relative to a drive and network paths are not accepted.
+pub fn is_drive_path(path: str) -> bool {
+    if path.len() < 3 { return false }
+    let c = path.byte(0)
+    let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+    letter && path.byte(1) == ':' && (path.byte(2) == '\\' || path.byte(2) == '/')
+}
+
+pub fn is_absolute(path: str) -> bool {
+    if is_windows() { is_drive_path(path) } else { path.starts_with("/") }
+}
+
+priv fn is_plain_name(name: str) -> bool {
+    if name.len() == 0 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '\\' || c == '/' || c == ':' || c < 32 { return false }
+    }
+    true
+}
+
+/// Whether a read of standard input returns at once, with bytes or because the input has ended. Sockets are polled on
+/// Windows, but pipes cannot be.
+pub fn input_waits() -> bool needs { std.sys.Fs } {
+    (slurp("/proc/self/input") ?? "1").trim() != "0"
+}
+
+priv fn failure(path: str) -> std.sys.IoError needs { Win32 } {
+    std.sys.win_error_to_io(Win32.last_error(), path)
+}
+
+priv fn shut(handle: u64) needs { Win32 } {
+    let _ = Win32.close(handle)
+}
+
+priv fn release(memory: u64) needs { Win32 } {
+    let _ = Win32.free(memory)
+}
+
+priv fn missing(path: str) -> std.sys.IoError {
+    std.sys.io(.NotFound, path)
+}
+
+priv fn words(count: u64) -> Vec<u64> {
+    Vec.filled<u64>(count, 0)
+}
+
+priv fn units(count: u64) -> Vec<u16> {
+    Vec.filled<u16>(count, 0)
+}
+
+priv fn memory_text(path: str) -> str needs { Win32 } fails { std.sys.IoError } {
+    let m = words(8)
+    m[0] = 64
+    if Win32.memory(mut m) == 0 { fail failure(path) }
+    let p = words(13)
+    p[0] = 104
+    if Win32.performance(mut p, 104) == 0 { fail failure(path) }
+    let total = m[1]
+    let free = m[2]
+    let limit = m[3]
+    let left = m[4]
+    if total == 0 || limit == 0 || free > total || left > limit { fail std.sys.io(.Invalid, path) }
+    let available = if left < free { left } else { free }
+    let cache = p[6] * p[10]
+    "MemTotal: ${total / 1024} kB\nMemAvailable: ${available / 1024} kB\nSwapTotal: ${limit / 1024} kB\nSwapFree: ${left / 1024} kB\nInactive(file): ${cache / 1024} kB\n"
+}
+
+/// The start time of the System process, which is fixed when Windows boots and does not move with the clock.
+priv fn boot_text(path: str) -> str needs { Win32 } fails { std.sys.IoError } {
+    let room: u64 = 65536
+    while room <= 8388608 {
+        let info = words(room)
+        let needed: u32 = 0
+        let status = Win32.system_info(5, mut info, (room * 8).to_u32(), mut needed)
+        if status == LENGTH_MISMATCH {
+            room *= 2
+            continue
+        }
+        if status != 0 { fail std.sys.io(.Invalid, path) }
+        let at: u64 = 0
+        while at + 11 <= room {
+            if info[at + 10] == 4 {
+                if info[at + 4] == 0 { fail std.sys.io(.Invalid, path) }
+                return "windows-${info[at + 4]}\n"
+            }
+            let step = (info[at] & 4294967295) / 8
+            if step == 0 { fail std.sys.io(.Invalid, path) }
+            at += step
+        }
+        fail std.sys.io(.Invalid, path)
+    }
+    fail std.sys.io(.Invalid, path)
+}
+
+priv fn version_text(path: str) -> str needs { Win32 } fails { std.sys.IoError } {
+    let info = Vec.filled<u32>(69, 0)
+    info[0] = 276
+    if Win32.version(mut info) != 0 { fail std.sys.io(.Invalid, path) }
+    "${info[1]}.${info[2]}.${info[3]}\n"
+}
+
+priv fn created(process: u64, path: str) -> u64 needs { Win32 } fails { std.sys.IoError } {
+    let start: u64 = 0
+    let end: u64 = 0
+    let kernel: u64 = 0
+    let user: u64 = 0
+    if Win32.times(process, mut start, mut end, mut kernel, mut user) == 0 { fail failure(path) }
+    start
+}
+
+/// A handle to a process that still runs. One that has ended can still be opened while anyone has a handle to it.
+priv fn open_live(pid: u32, path: str) -> u64 needs { Win32 } fails { std.sys.IoError } {
+    let process = Win32.open_process(QUERY_AND_WAIT, 0, pid)
+    if process == 0 {
+        if pid == 0 || Win32.last_error() == NO_SUCH_PROCESS { fail missing(path) }
+        fail failure(path)
+    }
+    if Win32.wait(process, 0) == 0 {
+        let _ = Win32.close(process)
+        fail missing(path)
+    }
+    process
+}
+
+/// Private memory that is in RAM. It is what a process adds to the use that `GlobalMemoryStatusEx` reports, so it can be
+/// credited without counting shared pages twice. Windows 10 22H2 or Windows Server 2025 is the first to report it.
+priv fn private_bytes(process: u64, path: str) -> u64 needs { Win32 } fails { std.sys.IoError } {
+    let c = words(12)
+    c[0] = 96
+    if Win32.process_memory(process, mut c, 96) == 0 { fail failure(path) }
+    c[10]
+}
+
+priv fn process_text(t: JobTable, rest: str, path: str) -> str needs { Win32 } fails { std.sys.IoError } {
+    let parts = rest.split("/")
+    if parts.len() != 2 { fail missing(path) }
+    let pid = std.num.parse_u32(parts[0]) ?? fail missing(path)
+    let process = open_live(pid, path)?
+    defer shut(process)
+    if parts[1] == "status" { return "Tgid:\t$pid\n" }
+    if parts[1] == "stat" { return "$pid (process) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 0 1 0 ${created(process, path)?} 0\n" }
+    if parts[1] == "smaps_rollup" { return "Pss_Anon: ${private_bytes(process, path)? / 1024} kB\n" }
+    if parts[1] == "cgroup" {
+        for s in t.scopes {
+            let found: i32 = 0
+            if Win32.in_job(process, s.job, mut found) == 0 { fail failure(path) }
+            if found != 0 { return "0::${s.path}\n" }
+        }
+        return "0::/\n"
+    }
+    fail missing(path)
+}
+
+priv fn active(job: u64, path: str) -> u64 needs { Win32 } fails { std.sys.IoError } {
+    let info = words(6)
+    if Win32.query_job(job, 1, mut info, 48, 0) == 0 { fail failure(path) }
+    info[5] & 4294967295
+}
+
+priv fn members(job: u64, path: str) -> Vec<u32> needs { Win32 } fails { std.sys.IoError } {
+    let room: u64 = 64
+    while room <= MOST_PIDS {
+        let info = words(room + 1)
+        if Win32.query_job(job, 3, mut info, ((room + 1) * 8).to_u32(), 0) != 0 {
+            let out: Vec<u32> = []
+            let listed = info[0] >> 32
+            for i in 0..listed { out.push(info[i + 1].to_u32()) }
+            return out
+        }
+        if Win32.last_error() != MORE_DATA { fail failure(path) }
+        room *= 4
+    }
+    fail std.sys.io(.Invalid, path)
+}
+
+priv fn job_bytes(job: u64, path: str) -> u64 needs { Win32 } fails { std.sys.IoError } {
+    let sum: u64 = 0
+    for pid in members(job, path)? {
+        let process = Win32.open_process(QUERY_AND_WAIT, 0, pid)
+        if process == 0 {
+            if Win32.last_error() == NO_SUCH_PROCESS { continue }
+            fail failure(path)
+        }
+        defer shut(process)
+        let found: i32 = 0
+        if Win32.in_job(process, job, mut found) == 0 { fail failure(path) }
+        if found != 0 && Win32.wait(process, 0) != 0 { sum += private_bytes(process, path)? }
+    }
+    sum
+}
+
+/// Splits `/ballast/name/file` into the scope `/ballast/name` and `file`.
+priv fn cut(rest: str) -> (str, str) {
+    let at: u64 = 0
+    for i in 0..rest.len() {
+        if rest.byte(i) == '/' { at = i }
+    }
+    (rest[..at].clone(), rest[at + 1..].clone())
+}
+
+priv fn scope_at(t: JobTable, scope: str) -> Option<u64> {
+    for i in 0..t.scopes.len() {
+        if t.scopes[i].path == scope { return .Some(i) }
+    }
+    .None
+}
+
+priv fn scope_text(t: JobTable, rest: str, path: str) -> str needs { Win32 } fails { std.sys.IoError } {
+    let (scope, file) = cut(rest)
+    if file == "cgroup.subtree_control" { return "memory\n" }
+    let .Some(at) = scope_at(t, scope) else { fail missing(path) }
+    let s = t.scopes[at]
+    if file == "cgroup.events" { return if active(s.job, path)? > 0 { "populated 1\n" } else { "populated 0\n" } }
+    if file == "memory.current" { return "${job_bytes(s.job, path)?}\n" }
+    if file == "memory.stat" { return "anon ${job_bytes(s.job, path)?}\nshmem 0\nunevictable 0\ninactive_file 0\nactive_file 0\n" }
+    if file == "cgroup.procs" {
+        let out = ""
+        for pid in members(s.job, path)? { out.push("$pid\n") }
+        return out
+    }
+    if file == "job.leader" && s.process != 0 { return "${s.pid} ${s.ticks}\n" }
+    if file == "job.exit_code" && s.process != 0 {
+        if Win32.wait(s.process, 0) != 0 { return "" }
+        let code: u32 = 0
+        if Win32.exit_code(s.process, mut code) == 0 { fail failure(path) }
+        return "$code\n"
+    }
+    fail missing(path)
+}
+
+priv fn windows_text(t: JobTable, path: str) -> str needs { Win32 } fails { std.sys.IoError } {
+    if path == "/proc/meminfo" { return memory_text(path)? }
+    if path == "/proc/sys/kernel/random/boot_id" { return boot_text(path)? }
+    if path == "/proc/sys/kernel/osrelease" { return version_text(path)? }
+    if path == "/proc/sys/kernel/arch" { return "x86_64\n" }
+    if path == "/proc/self/input" {
+        let waiting: u32 = 0
+        let open = Win32.peek(Win32.standard(STANDARD_INPUT), 0, 0, 0, mut waiting, 0) != 0
+        return if open && waiting == 0 { "0\n" } else { "1\n" }
+    }
+    if path == "/proc/self/cgroup" { return "0::/windows/supervisor\n" }
+    if path.starts_with(PROC) { return process_text(t, path[PROC.len()..].clone(), path)? }
+    scope_text(t, path[CGROUPS.len() - 1..].clone(), path)?
+}
+
+priv fn answer(mut t: JobTable, path: str, mut into: std.bytes.Bytes) needs { Win32 } fails { std.sys.IoError } {
+    into.push_str(windows_text(t, path)?)
+}
+
+priv fn is_virtual(path: str) -> bool {
+    path.starts_with(PROC) || path.starts_with(CGROUPS)
+}
+
+priv fn scope_of(path: str) -> str {
+    path[CGROUPS.len() - 1..].clone()
+}
+
+priv fn open_scope(mut t: JobTable, path: str) needs { Win32 } fails { std.sys.IoError } {
+    let scope = scope_of(path)
+    if scope_at(t, scope) is .Some(_) { fail std.sys.io(.Exists, path) }
+    let job = Win32.create_job(0, 0)
+    if job == 0 { fail failure(path) }
+    let info = words(18)
+    info[2] = KILL_ON_JOB_CLOSE
+    if Win32.limit_job(job, 9, info, 144) == 0 {
+        let why = failure(path)
+        let _ = Win32.close(job)
+        fail why
+    }
+    t.scopes.push(JobScope { path: scope, job })
+}
+
+priv fn close_scope(mut t: JobTable, path: str) needs { Win32 } fails { std.sys.IoError } {
+    let .Some(at) = scope_at(t, scope_of(path)) else { fail missing(path) }
+    if active(t.scopes[at].job, path)? > 0 { fail std.sys.io(.NotEmpty, path) }
+    let s = t.scopes.remove(at) ?? fail missing(path)
+    if s.process != 0 { let _ = Win32.close(s.process) }
+    let _ = Win32.close(s.job)
+}
+
+priv fn text_of_units(from: Vec<u16>, count: u32, path: str) -> str fails { std.sys.IoError } {
+    if count == 0 || count.to_u64() >= from.len() { fail missing(path) }
+    std.sys.utf16_to_utf8(from) ?? fail std.sys.io(.Invalid, path)
+}
+
+priv fn windows_directory(path: str) -> str needs { Win32 } fails { std.sys.IoError } {
+    let room = units(1024)
+    let n = Win32.windows_directory(mut room, 1024)
+    text_of_units(room, n, path)?
+}
+
+priv fn has_key(env: Vec<str>, key: str) -> bool {
+    for pair in env {
+        if pair.len() > key.len() && pair.byte(key.len()) == '=' {
+            let same = true
+            for i in 0..key.len() {
+                let c = pair.byte(i)
+                let upper = if c >= 'a' && c <= 'z' { c - 32 } else { c }
+                if upper != key.byte(i) { same = false }
+            }
+            if same { return true }
+        }
+    }
+    false
+}
+
+priv fn value_of(env: Vec<str>, key: str) -> str {
+    for pair in env {
+        if has_key([pair.clone()], key) { return pair[key.len() + 1..].clone() }
+    }
+    ""
+}
+
+/// The directories of a PATH, each with a drive. Any other one would depend on the current directory or name another machine.
+priv fn search_path(from: str) -> Option<str> {
+    let out = ""
+    for part in from.split(";") {
+        if part.len() == 0 { continue }
+        if !is_drive_path(part) { return .None }
+        if out.len() > 0 { out.push(";") }
+        out.push(part)
+    }
+    if out.len() > 0 { .Some(out) } else { .None }
+}
+
+/// An absolute path as it is, or a plain name looked up in the PATH of the workload. The directories that Windows would
+/// search by itself, such as the current one, are not used. A batch file would parse its arguments again and is refused.
+priv fn program_path(name: str, env: Vec<str>, path: str) -> str needs { Win32 } fails { std.sys.IoError } {
+    let found = name.clone()
+    if !is_drive_path(name) {
+        if !is_plain_name(name) { fail std.sys.io(.Invalid, path) }
+        let within = search_path(value_of(env, "PATH")) ?? fail std.sys.io(.Invalid, path)
+        let room = units(32768)
+        let n = Win32.find(std.sys.utf8_to_utf16_nul(within), std.sys.utf8_to_utf16_nul(name), std.sys.utf8_to_utf16_nul(".exe"), 32768, mut room, 0)
+        found = text_of_units(room, n, path)?
+        if !is_drive_path(found) { fail std.sys.io(.Invalid, path) }
+    }
+    if std.sys.win_is_batch_extension(found) { fail std.sys.io(.Invalid, path) }
+    found
+}
+
+priv fn keep<T>(_v: T) {}
+
+/// Starts a process that is in the job from its first instruction on. It inherits one handle, to `NUL`.
+priv fn start_in_job(job: u64, program: str, args: Vec<str>, env: Vec<str>, cwd: str, path: str) -> (u64, u32) needs { Win32 } fails { std.sys.IoError } {
+    let null = Win32.open_file(std.sys.utf8_to_utf16_nul("NUL"), 3221225472, 3, [24, 0, 1], 3, 0, 0)
+    if null == INVALID_HANDLE { fail failure(path) }
+    defer shut(null)
+    let size: u64 = 0
+    let _ = Win32.start_list(0, 2, 0, mut size)
+    if size == 0 { fail failure(path) }
+    let list = Win32.allocate(64, size)
+    if list == 0 { fail failure(path) }
+    defer release(list)
+    if Win32.start_list(list, 2, 0, mut size) == 0 { fail failure(path) }
+    defer Win32.end_list(list)
+    let jobs: Vec<u64> = [job]
+    defer keep(jobs)
+    let handles: Vec<u64> = [null]
+    defer keep(handles)
+    if Win32.add_to_list(list, 0, JOB_LIST, jobs, 8, 0, 0) == 0 { fail failure(path) }
+    if Win32.add_to_list(list, 0, HANDLE_LIST, handles, 8, 0, 0) == 0 { fail failure(path) }
+    let startup = words(14)
+    startup[0] = 112
+    startup[7] = 256 << 32
+    startup[10] = null
+    startup[11] = null
+    startup[12] = null
+    startup[13] = list
+    let line = std.sys.utf8_to_utf16_nul(std.sys.win_build_command_line(program, args))
+    if line.len() > 32767 { fail std.sys.io(.Invalid, path) }
+    let made = words(3)
+    let block = std.sys.win_build_env_block(env)
+    let wide = std.sys.utf8_to_utf16_nul(cwd)
+    let where: Option<[u16]> = if cwd.len() > 0 { .Some(wide) } else { .None }
+    if Win32.create(std.sys.utf8_to_utf16_nul(program), mut line, 0, 0, 1, LAUNCH_FLAGS, block, where, startup, mut made) == 0 { fail failure(path) }
+    let _ = Win32.close(made[1])
+    (made[0], made[2].to_u32())
+}
+
+priv fn start_workload(mut t: JobTable, at: u64, bytes: Vec<u8>, path: str) needs { Win32 } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.from_vec(bytes.clone()).into_str() ?? fail std.sys.io(.Invalid, path)
+    let parts = text.split("\0")
+    if t.scopes[at].process != 0 || parts.len() < 3 { fail std.sys.io(.Invalid, path) }
+    let count = std.num.parse_u64(parts[1]) ?? fail std.sys.io(.Invalid, path)
+    if count == 0 || count > parts.len() - 2 { fail std.sys.io(.Invalid, path) }
+    let args: Vec<str> = []
+    for i in 3..count + 2 { args.push(parts[i].clone()) }
+    let env: Vec<str> = []
+    for i in count + 2..parts.len() { env.push(parts[i].clone()) }
+    let root = windows_directory(path)?
+    if !has_key(env, "PATH") { env.push("PATH=$root\\System32;$root") }
+    if !has_key(env, "SYSTEMROOT") { env.push("SystemRoot=$root") }
+    if !has_key(env, "WINDIR") { env.push("windir=$root") }
+    let program = program_path(parts[2], env, path)?
+    let (process, pid) = start_in_job(t.scopes[at].job, program, args, env, parts[0], path)?
+    t.scopes[at].process = process
+    t.scopes[at].pid = pid
+    t.scopes[at].ticks = created(process, path)?
+}
+
+/// A console event reaches only the processes of the console that the sender is attached to. So a helper sends it, inside
+/// the job: while the helper runs the job is not empty, and the first process keeps its pid.
+priv fn interrupt(s: JobScope, path: str) needs { Win32 } fails { std.sys.IoError } {
+    if s.process == 0 || Win32.wait(s.process, 0) == 0 { return }
+    let room = units(32768)
+    let n = Win32.own_path(0, mut room, 32768)
+    let program = text_of_units(room, n, path)?
+    let root = windows_directory(path)?
+    let (helper, _) = start_in_job(s.job, program, ["enter", "--break", "${s.pid}"], ["SystemRoot=$root"], "", path)?
+    let _ = Win32.close(helper)
+}
+
+priv fn write_scope(mut t: JobTable, path: str, bytes: Vec<u8>) needs { Win32 } fails { std.sys.IoError } {
+    let (scope, file) = cut(scope_of(path))
+    let .Some(at) = scope_at(t, scope) else { fail missing(path) }
+    if file == "cgroup.kill" {
+        if Win32.end_job(t.scopes[at].job, 1) == 0 { fail failure(path) }
+    } else if file == "job.launch" {
+        start_workload(mut t, at, bytes, path)?
+    } else if file == "job.interrupt" {
+        interrupt(t.scopes[at], path)?
+    } else {
+        fail missing(path)
+    }
+}
+
+/// Answers for `/proc` and `/sys/fs/cgroup` on Windows, with jobs for cgroups, so that the engine needs no second version.
+/// Every other path goes to the file system.
+pub layer WindowsFs: std.sys.Fs needs { std.sys.Fs, Win32 } {
+    let table: std.sync.Mutex<JobTable> = std.sync.Mutex.new(JobTable {})
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        if !is_virtual(path) {
+            std.sys.Fs.read_into(path, mut into)?
+            return
+        }
+        let done: Result<(), std.sys.IoError> = table.with({ t => try answer(mut t, path, mut into) })
+        done?
+    }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        if !is_virtual(path) {
+            std.sys.Fs.write(path, bytes)?
+            return
+        }
+        let done: Result<(), std.sys.IoError> = table.with({ t => try write_scope(mut t, path, bytes) })
+        done?
+    }
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        if is_virtual(path) { true } else { std.sys.Fs.exists(path)? }
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if is_virtual(path) { fail missing(path) }
+        std.sys.Fs.stat(path)?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        if !is_virtual(path) {
+            std.sys.Fs.create_dir_mode(path, mode)?
+            return
+        }
+        let done: Result<(), std.sys.IoError> = table.with({ t => try open_scope(mut t, path) })
+        done?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        if !is_virtual(path) {
+            std.sys.Fs.remove(path)?
+            return
+        }
+        let done: Result<(), std.sys.IoError> = table.with({ t => try close_scope(mut t, path) })
+        done?
+    }
+    ..
+}
+
+/// `enter --break PID`: sends CTRL_BREAK to the process group that PID leads. Another process on its console gets nothing.
+pub fn send_break(args: Vec<str>) -> u8 needs { Win32 } {
+    if args.len() != 3 || args[1] != "--break" { return 127 }
+    let pid = std.num.parse_u32(args[2]) ?? return 127
+    if pid == 0 { return 127 }
+    let _ = Win32.leave_console()
+    if Win32.join_console(pid) == 0 { return 1 }
+    if Win32.raise(1, pid) == 0 { return 1 }
+    0
+}
+
+test "only a path with a drive is absolute on Windows" {
+    assert is_drive_path("C:\\a") && is_drive_path("d:/a")
+    for bad in ["", "C:", "C:a", "\\a", "/a", "\\\\host\\share", "a\\b", "1:\\a"] { assert !is_drive_path(bad) }
+}
+
+test "a program is a plain name or a path with a drive" {
+    assert is_plain_name("ping.exe") && is_plain_name("a b")
+    for bad in ["", "..\\a", "a/b", "C:a", "a\nb"] { assert !is_plain_name(bad) }
+}
+
+test "a search path has only directories with a drive" {
+    assert search_path("C:\\a;;D:/b;") == .Some("C:\\a;D:/b")
+    for bad in ["", ";", ".", "C:.", "C:", "\\a", "\\\\host\\share", "C:\\a;.", "C:\\a;b"] { assert search_path(bad) is .None }
+}
+
+test "a scope path is cut at its file" {
+    assert cut("/ballast/w-1/cgroup.kill") == ("/ballast/w-1", "cgroup.kill")
+    assert cut("/cgroup.procs") == ("", "cgroup.procs")
+}
+
+test "environment names have no case" {
+    assert has_key(["Path=x"], "PATH") && !has_key(["PATHEXT=x"], "PATH")
+    assert value_of(["a=1", "path=C:\\x"], "PATH") == "C:\\x"
+}
