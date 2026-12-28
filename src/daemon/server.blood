@@ -19,6 +19,7 @@ pub struct Conn {
     closing: bool = false
     gone: bool = false
     last: u64
+    begun: u64 = 0
     writes: bool = false
     drains: bool = false
 }
@@ -102,7 +103,10 @@ priv fn flush(mut c: Conn, mut poll: std.sys.Poller) needs { std.sys.Net, std.sy
     }
 }
 
-priv fn receive(mut c: Conn) needs { std.sys.Net } {
+/// `begun` is when the input that is not served yet began to come. It stays while any of it is left, so no request seems
+/// younger than it is.
+priv fn receive(mut c: Conn) needs { std.sys.Net, std.sys.Clock } {
+    if c.inbox.len() == 0 { c.begun = std.sys.Clock.now() }
     let f = std.os.from_raw(c.fd)
     try {
         let n = std.sys.Net.recv_upto(f, mut c.inbox, 65536)?
@@ -142,7 +146,7 @@ priv fn serve_requests(mut s: Server, at: u64) needs { std.sys.Fs, std.sys.Clock
                 s.conns[at].inbox.consume(r.head + r.length)
                 if r.close { s.conns[at].closing = true }
                 let routed = try {
-                    route(mut s.engine, r, body, s.conns[at].id)?
+                    route(mut s.engine, r, body, s.conns[at].id, s.conns[at].begun)?
                 } catch {
                     p => Routed { reply: .Some(p.reply()) },
                 }
@@ -239,6 +243,7 @@ pub fn run(mut s: Server, listener: i32, signals: std.sys.SignalWatcher, mut pol
             s.engine.sweep() ?? ()
             let _ = s.engine.thrashing()
             s.engine.watch_processes()
+            s.engine.forget_closed(later)
             bury(mut s, mut poll, later)
         }
         s.engine.pump(changed || s.stopping)

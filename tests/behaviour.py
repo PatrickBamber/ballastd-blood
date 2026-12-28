@@ -2194,6 +2194,37 @@ def closing_a_session_ends_only_what_it_was_granted(port):
         assert len(reservations(d)) == 1
 
 
+@own
+def a_closed_session_stays_closed_however_many_close_after_it(port):
+    with tight(port, capacity=8 << 30) as d:
+        lease, hold = {"workload": "two", "owner": "late"}, {"size": "64MiB", "owner": "late", "ttl_s": 300}
+        under_way = []
+        for path, body in (("/leases", lease), ("/reservations", hold)):
+            text = json.dumps(body)
+            conn = http.client.HTTPConnection("127.0.0.1", d.port, timeout=30)
+            conn.putrequest("POST", path)
+            for name, value in (("Authorization", f"Bearer {TOKEN}"), ("ballastd-session", "s1"), ("Content-Length", str(len(text)))):
+                conn.putheader(name, value)
+            conn.endheaders(text[:5].encode())
+            under_way.append((conn, text[5:].encode()))
+        assert in_session(d, "DELETE", "/sessions/s1") == (200, {"reservations": 0, "leases": 0})
+        for number in range(1100):
+            assert d.call("DELETE", f"/sessions/other-{number}")[0] == 200
+        answers = []
+        for conn, rest in under_way:
+            conn.send(rest)
+            answer = conn.getresponse()
+            answers.append((answer.status, json.loads(answer.read()).get("error", {}).get("code")))
+            conn.close()
+        for path, body in (("/leases", lease), ("/reservations", hold)):
+            status, body = in_session(d, "POST", path, body)
+            answers.append((status, body.get("error", {}).get("code")))
+        left = (len(d.call("GET", "/leases")[1]), len(reservations(d)))
+        assert (answers, left) == ([(409, "session_closed")] * 4, (0, 0)), (answers, left)
+        assert in_session(d, "POST", "/reservations", hold, "s2")[0] == 201
+        assert reserve(d, "64MiB", "late")[0] == 201
+
+
 def attempt(item):
     number, test = item
     try:

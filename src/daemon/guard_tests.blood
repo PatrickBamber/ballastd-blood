@@ -75,3 +75,49 @@ test "an admission on a Mac under pressure fails with memory_thrashing" {
         }
     }
 }
+
+priv fn session_verdict(e: Engine, session: str, begun: u64, now: u64) -> str {
+    try { e.admit_session(session, begun, now)?; "" } catch { Problem { code, .. } => code.clone() }
+}
+
+test "a closed session is refused for longer than a request of it can take" {
+    let e = engine_of()?
+    let longest = e.cfg.admission + 60 * SECOND
+    e.remember_closed("s1", SECOND)
+    e.forget_closed(SECOND + longest)
+    e.forget_closed(2 * SECOND + longest)
+    assert session_verdict(e, "s1", SECOND, SECOND + longest) == "session_closed"
+    assert session_verdict(e, "s2", SECOND, SECOND + longest) == ""
+    assert session_verdict(e, "s2", SECOND, SECOND + longest + 1) == "request_too_old"
+    let over = 2 * SECOND + longest + 60 * SECOND
+    e.forget_closed(over)
+    assert session_verdict(e, "s1", over, over) == "session_closed"
+    e.forget_closed(over + SECOND)
+    assert session_verdict(e, "s1", over, over) == "" && e.closed_sessions.len() == 0
+    assert session_verdict(e, "s1", SECOND, over) == "request_too_old"
+}
+
+test "the time of a closed session covers a long admission wait" {
+    let e = engine_of()?
+    e.cfg.admission = 3600 * SECOND
+    e.remember_closed("s1", 0)
+    e.forget_closed(3600 * SECOND)
+    e.forget_closed(3601 * SECOND)
+    assert session_verdict(e, "s1", 0, 3601 * SECOND) == "session_closed"
+    e.cfg.admission = SECOND
+    assert session_verdict(e, "s2", 0, 61 * SECOND) == ""
+}
+
+test "without room for another closed session all sessions are refused for a time" {
+    let e = engine_of()?
+    for i in 0..MOST_CLOSED_SESSIONS { e.closed_sessions.push(ClosedSession { id: "s$i", until: 1000 * SECOND }) }
+    e.remember_closed("s7", SECOND)
+    assert session_verdict(e, "new", SECOND, SECOND) == ""
+    e.remember_closed("late", SECOND)
+    assert e.closed_sessions.len() == MOST_CLOSED_SESSIONS
+    assert session_verdict(e, "late", SECOND, SECOND) == "too_many_sessions" && session_verdict(e, "s1", SECOND, SECOND) == "session_closed"
+    e.forget_closed(2000 * SECOND)
+    assert session_verdict(e, "late", 2000 * SECOND, 2000 * SECOND) == "too_many_sessions"
+    e.forget_closed(2001 * SECOND)
+    assert session_verdict(e, "new", 2001 * SECOND, 2001 * SECOND) == "" && e.closed_sessions.len() == 0
+}
