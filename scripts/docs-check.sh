@@ -58,10 +58,10 @@ claims() {
   units "$1" | awk -v name="$2" -v file="$1" '
     BEGIN {
       end = "($|[.,;:!?)|])"
-      status = "(not (yet )?(supported|available|working)|unsupported|not yet" end "|not yet there|planned|next" end "|next (up|in line|release|platform)|(coming )?in development|(does|do) not (yet )?work|(doesn.t) (yet )?work)"
+      status = "(not (yet )?(supported|available|working)|unsupported|not yet" end "|not yet there|planned|next" end "|coming soon|unavailable" end "|next (up|in line|release|platform)|(coming )?in development|(does|do) not (yet )?work|(doesn.t) (yet )?work)"
       link = "( support| port| version)?( (with|on) apple silicon)?( (is|are|remains|stays))?( (still|currently|only))?:? "
       about = name link status
-      before = "(planned|next|in development):? (is |comes )?" name
+      before = "(planned|next|coming soon|in development):? (is |comes )?" name
       lacks = "(does not|do not|doesn.t) (yet )?(support|run on|work on) " name
     }
     {
