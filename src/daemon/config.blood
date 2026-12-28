@@ -35,6 +35,7 @@ pub struct Config {
     admission: u64 = 120000000000
     cooldown: u64 = 60000000000
     psi_guard: bool = true
+    limits: ballast.host.StrainLimits = ballast.host.StrainLimits {}
     queue_limit: u64 = 64
     pools: Vec<PoolConfig> = []
     domains: Vec<DomainConfig> = []
@@ -92,6 +93,81 @@ priv fn seconds_of(v: toml.Value, at: str, key: str, fallback: u64) -> u64 fails
     }
     if s < 0.001 || s > 315360000.0 { fail bad("$at.$key must be between 0.001 and 315360000 seconds") }
     ballast.text.nanos(s)
+}
+
+priv fn switch_of(v: toml.Value, key: str, fallback: bool) -> bool fails { ConfigError } {
+    let .Some(found) = v.get(key) else { return fallback }
+    match found {
+        .Bool(b) => b,
+        _ => fail bad("advanced.$key must be true or false"),
+    }
+}
+
+priv fn percent_of(v: toml.Value, key: str, most: f64, fallback: f64) -> f64 fails { ConfigError } {
+    let .Some(found) = v.get(key) else { return fallback }
+    let p: f64 = match found {
+        .Int(n) => n.to_f64(),
+        .Float(x) => x,
+        _ => fail bad("advanced.$key must be a number"),
+    }
+    if !(p >= 0.0 && p <= most) { fail bad("advanced.$key must be between 0 and $most") }
+    p
+}
+
+priv fn size_of(v: toml.Value, key: str, fallback: u64) -> u64 fails { ConfigError } {
+    let .Some(found) = v.get(key) else { return fallback }
+    bytes_of(found, "advanced.$key")?
+}
+
+priv fn read_limits(v: toml.Value, base: ballast.host.StrainLimits) -> ballast.host.StrainLimits fails { ConfigError } {
+    known(v, "advanced", ["macos_refuse_at_warning", "macos_refuse_at_critical", "macos_segments_percent", "macos_swap_used_percent", "macos_swapfiles", "macos_swapout_bytes_per_s", "macos_vm_free_bytes"])?
+    let files = base.swapfiles
+    if v.get("macos_swapfiles") is .Some(found) {
+        files = match found {
+            .Int(n) => if n < 0 || n > 100 { fail bad("advanced.macos_swapfiles must be 0 to 100") } else { n.to_u64() },
+            _ => fail bad("advanced.macos_swapfiles must be an integer"),
+        }
+    }
+    ballast.host.StrainLimits {
+        refuse_at_warning: switch_of(v, "macos_refuse_at_warning", base.refuse_at_warning)?
+        refuse_at_critical: switch_of(v, "macos_refuse_at_critical", base.refuse_at_critical)?
+        segments_percent: percent_of(v, "macos_segments_percent", 100.0, base.segments_percent)?
+        swap_used_percent: percent_of(v, "macos_swap_used_percent", 1000.0, base.swap_used_percent)?
+        swapfiles: files
+        swapout_rate: size_of(v, "macos_swapout_bytes_per_s", base.swapout_rate)?
+        vm_free: size_of(v, "macos_vm_free_bytes", base.vm_free)?
+    }
+}
+
+/// A `KEY=VALUE` of the command line, read as one line of `[advanced]`. The characters that are let through can not
+/// end that line or start another.
+priv fn override_line(pair: str) -> str fails { ConfigError } {
+    let cut: Option<u64> = .None
+    for i in 0..pair.len() {
+        let c = pair.byte(i)
+        if c == '=' && cut is .None {
+            cut = .Some(i)
+        } else if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '+' || c == '-') {
+            fail bad("--advanced takes KEY=VALUE")
+        }
+    }
+    let .Some(at) = cut else { fail bad("--advanced takes KEY=VALUE") }
+    if at == 0 || at + 1 == pair.len() { fail bad("--advanced takes KEY=VALUE") }
+    let value = pair[at + 1..].clone()
+    let bare = value == "true" || value == "false" || try { let _ = std.num.parse_f64(value)?; true } catch { std.Malformed { .. } => false }
+    "${pair[..at]} = ${if bare { value } else { "\"$value\"" }}"
+}
+
+pub fn override_limits(mut c: Config, pairs: Vec<str>) fails { ConfigError } {
+    for pair in pairs {
+        let line = override_line(pair)?
+        let table = try {
+            toml.parse(line)?
+        } catch {
+            toml.Error { msg, .. } => fail bad("--advanced $pair: $msg"),
+        }
+        c.limits = read_limits(table, c.limits)?
+    }
 }
 
 priv fn table_of(v: toml.Value, key: str) -> toml.Value {
@@ -234,7 +310,7 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
     } catch {
         toml.Error { line, col, msg, .. } => fail bad("line $line, column $col: $msg"),
     }
-    known(root, "config", ["state_dir", "api", "daemon", "auto_optimise", "topology", "workloads", "policies"])?
+    known(root, "config", ["state_dir", "api", "daemon", "auto_optimise", "topology", "workloads", "policies", "advanced"])?
     let api = table_of(root, "api")
     known(api, "api", ["host", "port", "allowed_origins", "links", "links_dir", "queue_limit"])?
     let daemon = table_of(root, "daemon")
@@ -262,6 +338,7 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
         psi_guard: daemon.get_bool("psi_guard") ?? true
         queue_limit: limit.to_u64()
     }
+    if root.get("advanced") is .Some(advanced) { c.limits = read_limits(advanced, c.limits)? }
     let topology = table_of(root, "topology")
     known(topology, "topology", ["pools", "domains"])?
     read_pools(mut c, topology)?
@@ -277,4 +354,57 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
         }
     }
     c
+}
+
+priv const SMALL: str = r#"state_dir = "state"
+[[topology.pools]]
+id = "unified"
+kind = "unified"
+capacity_bytes = "8GiB"
+floor_bytes = "1GiB"
+[[topology.domains]]
+id = "host"
+kind = "host"
+pool = "unified"
+"#
+
+priv fn refuses_config(more: str) -> bool {
+    try { let _ = parse_config("$SMALL$more")?; false } catch { ConfigError { .. } => true }
+}
+
+priv fn refuses_override(pair: str) -> bool {
+    try {
+        let c = parse_config(SMALL)?
+        override_limits(mut c, [pair.clone()].to_vec())?
+        false
+    } catch {
+        ConfigError { .. } => true
+    }
+}
+
+test "the limits of the guard of macOS have defaults and can be set" {
+    let d = parse_config(SMALL)?.limits
+    assert d.refuse_at_warning && d.refuse_at_critical && d.segments_percent == 90.0 && d.swap_used_percent == 0.0
+    assert d.swapfiles == 0 && d.swapout_rate == 104857600 && d.vm_free == 8589934592
+    let set = parse_config("$SMALL[advanced]\nmacos_refuse_at_warning = false\nmacos_refuse_at_critical = false\nmacos_segments_percent = 75\nmacos_swap_used_percent = 250.5\nmacos_swapfiles = 40\nmacos_swapout_bytes_per_s = \"1GiB\"\nmacos_vm_free_bytes = 0\n")?.limits
+    assert !set.refuse_at_warning && !set.refuse_at_critical && set.segments_percent == 75.0 && set.swap_used_percent == 250.5
+    assert set.swapfiles == 40 && set.swapout_rate == 1073741824 && set.vm_free == 0
+}
+
+test "a bad limit of the guard of macOS is refused" {
+    for line in ["macos_refuse_at_warning = 1", "macos_refuse_at_critical = \"true\"", "macos_segments_percent = 101", "macos_segments_percent = -1", "macos_segments_percent = \"90\"", "macos_segments_percent = nan", "macos_swap_used_percent = 1000.5", "macos_swapfiles = 101", "macos_swapfiles = -1", "macos_swapfiles = 1.5", "macos_swapout_bytes_per_s = -1", "macos_swapout_bytes_per_s = 1.5", "macos_vm_free_bytes = \"lots\"", "macos_vm_free_bytes = true", "macos_other = 1"] {
+        assert refuses_config("[advanced]\n$line\n")
+    }
+    assert refuses_config("[[advanced]]\n")
+    let refused = try { let _ = parse_config("advanced = 1\n$SMALL")?; false } catch { ConfigError { .. } => true }
+    assert refused
+}
+
+test "the command line overrides a limit of the guard of macOS" {
+    let c = parse_config("$SMALL[advanced]\nmacos_swapfiles = 4\nmacos_vm_free_bytes = 1\n")?
+    override_limits(mut c, ["macos_vm_free_bytes=8GiB", "macos_segments_percent=50.5", "macos_refuse_at_warning=false", "macos_vm_free_bytes=2GiB"].to_vec())?
+    assert c.limits.vm_free == 2147483648 && c.limits.segments_percent == 50.5 && !c.limits.refuse_at_warning && c.limits.swapfiles == 4
+    for pair in ["macos_vm_free_bytes", "macos_vm_free_bytes=", "other=1", "=1", "macos_swapfiles=1\nmacos_vm_free_bytes=0", "macos_swapfiles=1 #", "macos_vm_free_bytes=\"1GiB\"", "macos_swapfiles=[1]", "macos_swapfiles=101", "macos_refuse_at_warning=yes"] {
+        assert refuses_override(pair)
+    }
 }

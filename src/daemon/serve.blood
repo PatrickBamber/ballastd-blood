@@ -4,6 +4,7 @@ pub struct ServeOptions {
     config: str = ""
     port: Option<u16> = .None
     fake: bool = false
+    advanced: Vec<str> = []
 }
 
 priv fn directory_of(path: str) -> str {
@@ -26,6 +27,7 @@ priv fn token_list(name: str) -> Vec<[u8; 32]> needs { std.sys.Env } fails { Con
 priv fn load(options: ServeOptions) -> Config needs { std.sys.Fs } fails { ConfigError } {
     let text = ballast.host.slurp(options.config) ?? fail ConfigError { message: "cannot read ${options.config}" }
     let cfg = parse_config(text)?
+    override_limits(mut cfg, options.advanced)?
     if options.port is .Some(p) { cfg.port = p }
     if options.fake { cfg.driver = "fake" }
     if !ballast.host.is_absolute(cfg.state_dir) { cfg.state_dir = "${directory_of(options.config)}/${cfg.state_dir}" }

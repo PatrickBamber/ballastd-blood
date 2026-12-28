@@ -16,6 +16,7 @@ from pathlib import Path
 
 from harness import BLOOD, READ, TOKEN, Daemon, blake3, workload
 from host import LINUX, MACOS, SLEEP, SYSTEM_PYTHON, alive, boot_id, group_members, start_ticks
+from smoke import Agent
 
 KIND = sys.argv[1] if len(sys.argv) > 1 else "blood"
 PORT = 18121 if KIND == "blood" else 18181
@@ -1970,6 +1971,258 @@ def the_pressure_of_a_mac_is_shown_as_it_is(port):
         assert psi["enabled"] and psi["level"] in ("normal", "warning", "critical") and 0 <= psi["available_percent"] <= 100, psi
         assert psi["some_avg10"] is None and psi["full_avg10"] is None and psi["errors"] == [], psi
         assert state["host_os"].startswith("macOS ") and state["boot_id"] == boot_id(), state["host_os"]
+
+
+@own
+@macos("Linux reads PSI")
+def a_mac_at_normal_pressure_admits(port):
+    with roomy(port) as d:
+        time.sleep(0.8)
+        psi = d.call("GET", "/status")[1]["psi"]
+        lease, held = acquire(d, "small"), reserve(d, "64MiB")
+        if psi["level"] == "normal":
+            assert psi["thrashing"] is False and lease[0] == 201 and held[0] == 201, (psi, lease, held)
+        else:
+            for status, body in (lease, held):
+                assert status == 503 and body["error"]["code"] == "memory_thrashing", (psi, body)
+
+
+@own
+@macos("the limits are of the guard of macOS")
+def a_plan_on_a_blocked_mac_is_infeasible(port):
+    limits = '[advanced]\nmacos_vm_free_bytes = "1PiB"\n'
+    with roomy(port, limits) as d:
+        plan = d.call("POST", "/plan", {"workload": "small"}, fresh=True)[1]
+        assert plan["thrashing"] is True and plan["feasible"] is False, plan
+        assert plan["summary"].startswith("infeasible: ") and "admission blocked: " in plan["summary"], plan
+        for status, body in (acquire(d, "small"), reserve(d, "64MiB")):
+            assert status == 503 and body["error"]["code"] == "memory_thrashing", body
+    with roomy(port, limits, extra=["--advanced", "macos_vm_free_bytes=0"]) as d:
+        time.sleep(0.8)
+        if d.call("GET", "/status")[1]["psi"]["level"] == "normal":
+            plan = d.call("POST", "/plan", {"workload": "small"}, fresh=True)[1]
+            assert plan["feasible"] is True, plan
+            assert acquire(d, "small")[0] == 201 and reserve(d, "64MiB")[0] == 201
+
+
+def reservations(d):
+    return sorted(x["reservation_id"] for x in d.call("GET", "/reservations", fresh=True)[1])
+
+
+def helpers(server):
+    rows = subprocess.run(["ps", "-axo", "pid=,ppid=,args="], capture_output=True, text=True, check=True).stdout.splitlines()
+    return [int(x.split()[0]) for x in rows if x.split()[1] == str(server) and "mcp-session" in x]
+
+
+def within(seconds, what, check):
+    began = time.monotonic()
+    while not check():
+        assert time.monotonic() - began < seconds, what()
+        time.sleep(0.05)
+
+
+def disconnect(agent, stop):
+    if stop is None:
+        agent.process.stdin.close()
+    else:
+        agent.process.send_signal(stop)
+    agent.process.wait(8)
+    if not agent.process.stdin.closed:
+        agent.process.stdin.close()
+    agent.process.stdout.close()
+
+
+def held_by(agent, owner="same"):
+    failed, body = agent.tool("reserve_memory", owner=owner, size="64MiB", ttl_s=300)
+    assert not failed, body
+    return body["reservation"]["reservation_id"]
+
+
+@own
+def a_client_that_disconnects_releases_what_it_held(port):
+    with tight(port) as d:
+        plain = reserve(d, "64MiB", "same", ttl_s=300)[1]["reservation"]["reservation_id"]
+        other = Agent(d)
+        try:
+            foreign = sorted([plain, held_by(other)])
+            for stop in (None, signal.SIGTERM, signal.SIGINT, signal.SIGKILL):
+                agent = Agent(d)
+                held_by(agent)
+                extra = held_by(agent)
+                assert not agent.tool("release_reservation", owner="same", reservation_id=extra)[0]
+                assert len(reservations(d)) == 3, reservations(d)
+                helper = helpers(agent.process.pid)
+                if stop == signal.SIGTERM and helper:
+                    os.kill(helper[0], stop)
+                    time.sleep(0.2)
+                    assert alive(helper[0]) and len(reservations(d)) == 3, "a signal ended the helper"
+                began = time.monotonic()
+                disconnect(agent, stop)
+                within(5, lambda: (stop, reservations(d), foreign), lambda: reservations(d) == foreign)
+                assert len(helper) == 1, (stop, helper)
+                within(5, lambda: (stop, "helper left", helper), lambda: not alive(helper[0]))
+                assert time.monotonic() - began < 6, stop
+        finally:
+            disconnect(other, signal.SIGKILL)
+
+
+@own
+def a_client_that_disconnects_leaves_no_workload(port):
+    lenient = ["--advanced", "macos_vm_free_bytes=0", "--advanced", "macos_refuse_at_warning=false"] if MACOS else []
+    with roomy(port, capacity=2 << 30, floor=64 << 20, extra=lenient) as d:
+        status, body = acquire(d, "small", "same")
+        assert status == 201, body
+        kept, kept_pid = body["lease"]["lease_id"], body["lease"]["pid"]
+        for stop in (None, signal.SIGKILL):
+            agent = Agent(d)
+            failed, body = agent.tool("acquire_lease", workload="small", owner="same")
+            assert not failed, body
+            pid = body["lease"]["pid"]
+            assert alive(pid)
+            disconnect(agent, stop)
+            left = lambda: [x["lease_id"] for x in d.call("GET", "/leases", fresh=True)[1]]
+            within(5, lambda: (stop, left(), kept), lambda: left() == [kept] and not alive(pid))
+            assert alive(kept_pid)
+
+
+@own
+def a_disconnect_gives_up_a_wait(port):
+    with tight(port) as d:
+        blocker = reserve(d, "3GiB", "a", ttl_s=300)[1]["reservation"]["reservation_id"]
+        agent = Agent(d)
+        try:
+            held_by(agent)
+            call = {"name": "reserve_memory", "arguments": {"owner": "parked", "size": "4GiB", "wait_s": 30}}
+            agent.process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": call}) + "\n")
+            agent.process.stdin.flush()
+            queued(d, "parked")
+            began = time.monotonic()
+            agent.process.stdin.close()
+            assert agent.process.wait(8) == 0
+            assert time.monotonic() - began < 6
+            assert reservations(d) == [blocker], reservations(d)
+            assert d.call("DELETE", f"/reservations/{blocker}", {"owner": "a"}, fresh=True)[0] == 200
+            time.sleep(1)
+            assert reservations(d) == [], reservations(d)
+        finally:
+            if agent.process.poll() is None:
+                agent.process.kill()
+                agent.process.wait(10)
+
+
+def ask(agent, name, **arguments):
+    call = {"name": name, "arguments": arguments}
+    agent.process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": call}) + "\n")
+    agent.process.stdin.flush()
+
+
+@own
+def a_grant_that_a_killed_server_never_saw_is_released(port):
+    with tight(port) as d:
+        blocker = reserve(d, "3GiB", "a", ttl_s=300)[1]["reservation"]["reservation_id"]
+        foreign = sorted([reserve(d, "64MiB", "same", ttl_s=300)[1]["reservation"]["reservation_id"]])
+        agent = Agent(d)
+        try:
+            ask(agent, "reserve_memory", owner="same", size="4GiB", wait_s=30, ttl_s=300)
+            queued(d, "same")
+            agent.process.send_signal(signal.SIGSTOP)
+            assert d.call("DELETE", f"/reservations/{blocker}", {"owner": "a"}, fresh=True)[0] == 200
+            within(5, lambda: reservations(d), lambda: len(reservations(d)) == 2)
+        finally:
+            disconnect(agent, signal.SIGKILL)
+        within(6, lambda: (reservations(d), foreign), lambda: reservations(d) == foreign)
+
+
+@own
+def a_slow_release_does_not_keep_the_rest_of_a_session(port):
+    lenient = ["--advanced", "macos_vm_free_bytes=0", "--advanced", "macos_refuse_at_warning=false"] if MACOS else []
+    stubborn = launches("stubborn", "/bin/sh", "-c", "trap '' TERM; while :; do sleep 1; done").replace("stop_grace_s = 2.0", "stop_grace_s = 12.0")
+    with roomy(port, stubborn, capacity=2 << 30, floor=64 << 20, extra=lenient) as d:
+        foreign = [reserve(d, "64MiB", "same", ttl_s=300)[1]["reservation"]["reservation_id"]]
+        agent = Agent(d)
+        try:
+            held_by(agent)
+            failed, body = agent.tool("acquire_lease", workload="stubborn", owner="same")
+            assert not failed, body
+            lease, pid = body["lease"]["lease_id"], body["lease"]["pid"]
+            time.sleep(0.3)
+            ask(agent, "release_lease", lease_id=lease, owner="same")
+            time.sleep(0.3)
+            agent.process.stdin.close()
+            within(6, lambda: (reservations(d), foreign), lambda: reservations(d) == foreign)
+            assert alive(pid), "the workload was not stubborn"
+            within(20, lambda: "the workload is left", lambda: not alive(pid) and d.call("GET", "/leases", fresh=True)[1] == [])
+            assert agent.process.wait(5) == 0
+            assert '"stopped"' in agent.process.stdout.read()
+        finally:
+            if agent.process.poll() is None:
+                agent.process.kill()
+                agent.process.wait(10)
+
+
+def in_session(d, method, path, body=None, session="s1"):
+    conn = http.client.HTTPConnection("127.0.0.1", d.port, timeout=30)
+    try:
+        conn.request(method, path, None if body is None else json.dumps(body), {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json", "ballastd-session": session})
+        answer = conn.getresponse()
+        return answer.status, json.loads(answer.read())
+    finally:
+        conn.close()
+
+
+@own
+def closing_a_session_ends_only_what_it_was_granted(port):
+    with tight(port, capacity=8 << 30) as d:
+        lease, hold = {"workload": "two", "owner": "same"}, {"size": "64MiB", "owner": "same", "ttl_s": 300}
+        for session in ("s1", "s2"):
+            assert in_session(d, "POST", "/leases", lease, session)[0] == 201
+            assert in_session(d, "POST", "/reservations", hold, session)[0] == 201
+        assert reserve(d, "64MiB", "same")[0] == 201
+        with ThreadPoolExecutor(1) as one:
+            waits = one.submit(in_session, d, "POST", "/reservations", {**hold, "size": "4GiB", "owner": "parked", "wait_s": 30, "evict": False})
+            queued(d, "parked")
+            assert in_session(d, "DELETE", "/sessions/s1") == (200, {"reservations": 1, "leases": 1})
+            status, body = waits.result(5)
+            assert (status, body["error"]["code"]) == (409, "session_closed"), body
+        within(5, lambda: d.call("GET", "/leases")[1], lambda: len(d.call("GET", "/leases")[1]) == 1)
+        assert len(reservations(d)) == 2, reservations(d)
+        for path, body in (("/leases", lease), ("/reservations", hold)):
+            status, refused = in_session(d, "POST", path, body)
+            assert (status, refused["error"]["code"]) == (409, "session_closed"), refused
+        assert in_session(d, "DELETE", "/sessions/s1") == (200, {"reservations": 0, "leases": 0})
+        assert in_session(d, "DELETE", "/sessions/s2") == (200, {"reservations": 1, "leases": 1})
+        assert len(reservations(d)) == 1
+
+
+@own
+def a_closed_session_stays_closed_however_many_close_after_it(port):
+    with tight(port, capacity=8 << 30) as d:
+        lease, hold = {"workload": "two", "owner": "late"}, {"size": "64MiB", "owner": "late", "ttl_s": 300}
+        under_way = []
+        for path, body in (("/leases", lease), ("/reservations", hold)):
+            text = json.dumps(body)
+            conn = http.client.HTTPConnection("127.0.0.1", d.port, timeout=30)
+            conn.putrequest("POST", path)
+            for name, value in (("Authorization", f"Bearer {TOKEN}"), ("ballastd-session", "s1"), ("Content-Length", str(len(text)))):
+                conn.putheader(name, value)
+            conn.endheaders(text[:5].encode())
+            under_way.append((conn, text[5:].encode()))
+        assert in_session(d, "DELETE", "/sessions/s1") == (200, {"reservations": 0, "leases": 0})
+        for number in range(1100):
+            assert d.call("DELETE", f"/sessions/other-{number}")[0] == 200
+        answers = []
+        for conn, rest in under_way:
+            conn.send(rest)
+            answer = conn.getresponse()
+            answers.append((answer.status, json.loads(answer.read()).get("error", {}).get("code")))
+            conn.close()
+        for path, body in (("/leases", lease), ("/reservations", hold)):
+            status, body = in_session(d, "POST", path, body)
+            answers.append((status, body.get("error", {}).get("code")))
+        left = (len(d.call("GET", "/leases")[1]), len(reservations(d)))
+        assert (answers, left) == ([(409, "session_closed")] * 4, (0, 0)), (answers, left)
+        assert in_session(d, "POST", "/reservations", hold, "s2")[0] == 201
+        assert reserve(d, "64MiB", "late")[0] == 201
 
 
 def attempt(item):
