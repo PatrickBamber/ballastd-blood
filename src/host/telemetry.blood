@@ -61,6 +61,10 @@ pub fn slurp_or_gone(path: str) -> Option<str> needs { std.sys.Fs } fails { Prob
 
 pub fn put(path: str, text: str) needs { std.sys.Fs } fails { ProbeError } {
     try {
+        if is_windows() {
+            std.sys.Fs.write(path, std.bytes.of_str(text))?
+            return
+        }
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.write_all(fd, text)?

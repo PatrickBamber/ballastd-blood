@@ -647,6 +647,7 @@ priv fn launch(mut e: Engine, spec: u64, scope: str) -> (u32, u64) needs { std.s
     } catch {
         std.sys.IoError { .. } => fail problem(502, "driver_error", "cannot create workload scope $scope"),
     }
+    if ballast.host.is_windows() { return launch_in_job(e.cfg.specs[spec], base)? }
     let args: Vec<str> = ["enter", "$base/cgroup.procs", "--"]
     for a in e.cfg.specs[spec].argv { args.push(a.clone()) }
     let env: Vec<str> = []
@@ -693,6 +694,10 @@ priv fn launch(mut e: Engine, spec: u64, scope: str) -> (u32, u64) needs { std.s
 }
 
 priv fn signal_scope(scope: str) needs { std.sys.Fs, std.sys.Process } {
+    if ballast.host.is_windows() {
+        interrupt_job(scope)
+        return
+    }
     let pids = ballast.host.scope_pids(scope) ?? []
     for pid in pids {
         if pid > 1 { std.sys.Process.kill(pid.to_u64(), SIGTERM) ?? () }
@@ -1257,7 +1262,11 @@ priv fn exit_note(exit: Option<Exit>) -> str {
     if x.signal is .Some(n) { " signal=$n" } else { "" }
 }
 
-pub fn Engine.reap(mut e: Engine) needs { Reap } {
+pub fn Engine.reap(mut e: Engine) needs { Reap, std.sys.Fs } {
+    if std.os.target() is .Windows {
+        e.reap_jobs()
+        return
+    }
     loop {
         let status: i32 = 0
         let pid = Reap.any(-1, mut status, 1)

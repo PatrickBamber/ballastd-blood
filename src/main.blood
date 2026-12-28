@@ -24,19 +24,31 @@ priv fn serve_options(args: Vec<str>) -> Option<ballast.daemon.ServeOptions> {
 
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } {
     let args = std.os.args()
-    let verb = if args.len() > 0 { args[0].clone() } else { "" }
-    if verb == "enter" {
+    if std.os.target() is .Windows {
+        return provide { ballast.host.Win32 } {
+            if args.len() > 0 && args[0] == "enter" { return ballast.host.send_break(args) }
+            provide { std.Unsafe } {
+                provide { ballast.host.WindowsFs, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.daemon.Reap } { dispatch(args) }
+            }
+        }
+    }
+    if args.len() > 0 && args[0] == "enter" {
         return provide { std.sys.ProcSys, ballast.daemon.EnterSys } { ballast.daemon.enter(args) }
     }
+    provide { std.Unsafe } {
+        provide { ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.daemon.Reap } { dispatch(args) }
+    }
+}
+
+priv fn dispatch(args: Vec<str>) -> u8 needs { std.Unsafe, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.daemon.Reap } {
+    let verb = if args.len() > 0 { args[0].clone() } else { "" }
     if verb == "serve" {
         let .Some(options) = serve_options(args) else {
             std.sys.Stdio.eprintln("usage: ballastd-blood serve --config PATH [--port N] [--fake]")
             return 2
         }
         let self_path = std.sys.Process.self_path() ?? "/proc/self/exe"
-        return provide { std.Unsafe } {
-            provide { ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.daemon.Reap } { ballast.daemon.serve(options, self_path) }
-        }
+        return ballast.daemon.serve(options, self_path)
     }
     if verb == "--version" {
         ballast.client.print_line("ballastd-blood ${ballast.daemon.VERSION}")

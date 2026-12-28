@@ -47,6 +47,7 @@ pub struct GpuPool { free: u64, total: u64 }
 
 priv fn load(mut n: Nvml) needs { DynLib, NvmlCall } {
     n.tried = true
+    if std.os.target() is .Windows { return }
     let lib = DynLib.open(c"libnvidia-ml.so.1", RTLD_NOW)
     if lib == 0 { return }
     let f_init = DynLib.sym(lib, c"nvmlInit_v2")
