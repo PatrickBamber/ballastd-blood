@@ -16,6 +16,7 @@ pub struct Endpoint {
     host: str
     token: Option<str> = .None
     timeout: f64 = 30.0
+    session: Option<str> = .None
 }
 
 pub struct Answer {
@@ -94,6 +95,7 @@ pub fn start(e: Endpoint, method: str, path: str, body: Option<str>, timeout: f6
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("$method $path HTTP/1.1\r\nhost: ${e.host}\r\naccept: application/json\r\nconnection: close\r\n")
     if e.token is .Some(t) { out.push_str("authorization: Bearer $t\r\n") }
+    if e.session is .Some(id) { out.push_str("ballastd-session: $id\r\n") }
     let payload = body ?? ""
     if body is .Some(_) { out.push_str("content-type: application/json\r\n") }
     if payload.len() > 0 || method != "GET" { out.push_str("content-length: ${payload.len()}\r\n") }

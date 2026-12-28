@@ -10,6 +10,7 @@ pub const SETTLE_TIME: u64 = 5000000000
 /// The time that the memory counters of a stopped workload need to show that it is gone, with a margin.
 const VERIFY_TIME: u64 = 2500000000
 const LAST_TRY: u64 = 20000000
+const MOST_CLOSED_SESSIONS: u64 = 1024
 pub const NEVER: u64 = 18446744073709551615
 pub const LAST_LOOK: u64 = 5000000000
 
@@ -72,6 +73,7 @@ pub struct Proc {
     reap_by: u64 = 0
     settle_by: u64 = 0
     waiters: Vec<u64> = []
+    session: Option<str> = .None
     seen: Vec<ballast.host.Being> = []
 }
 
@@ -83,6 +85,7 @@ pub struct Note {
     pid: Option<u32>
     ticks: u64
     inode: u64 = 0
+    session: Option<str> = .None
 }
 
 pub struct Ending {
@@ -104,6 +107,7 @@ pub struct Ending {
 pub struct Want {
     ticket: u64 = 0
     conn: u64
+    session: Option<str> = .None
     is_lease: bool
     owner: str
     need: Vec<u64>
@@ -173,6 +177,7 @@ pub struct Engine {
     wants: Vec<Want> = []
     drains: Vec<Drain> = []
     answers: Vec<Answer> = []
+    closed_sessions: Vec<str> = []
     journal: Journal
     nvml: ballast.host.Nvml = ballast.host.Nvml {}
     boot: str
@@ -934,7 +939,7 @@ priv fn grant_lease(mut e: Engine, w: Want, now: u64) -> Reply needs { std.sys.F
         },
     }
     let scope = if e.is_fake() || ballast.host.is_macos() { "" } else { "${e.parent}/$wid" }
-    e.procs.push(Proc { lease: id, wid: wid.clone(), spec: w.spec, scope: scope.clone() })
+    e.procs.push(Proc { lease: id, wid: wid.clone(), spec: w.spec, scope: scope.clone(), session: w.session.clone() })
     let at = e.procs.len() - 1
     let failed: Option<Problem> = try {
         commit(mut e, .Grant(e.core.jobs[e.core.job_at(id) ?? 0].clone()))?
@@ -980,7 +985,7 @@ priv fn grant_hold(mut e: Engine, w: Want, now: u64) -> Reply needs { std.sys.Fs
     } catch {
         r => fail e.refused(r, name, w.owner),
     }
-    e.notes.push(Note { id, label: w.label.clone(), created: now, cgroup: target.cgroup.clone(), pid: if target.pid == 0 { .None } else { .Some(target.pid) }, ticks: target.ticks, inode: target.inode })
+    e.notes.push(Note { id, label: w.label.clone(), created: now, cgroup: target.cgroup.clone(), pid: if target.pid == 0 { .None } else { .Some(target.pid) }, ticks: target.ticks, inode: target.inode, session: w.session.clone() })
     let at = e.notes.len() - 1
     try {
         commit(mut e, .Keep(e.core.holds[e.core.hold_at(id) ?? 0].clone()))?
@@ -1309,6 +1314,42 @@ pub fn Engine.forget(mut e: Engine, conn: u64) {
     }
     for t in gone { e.core.dequeue(t) }
     e.wants.retain({ w => w.conn != conn })
+}
+
+/// Ends what was granted to a session, answered or not. Its id is remembered, so that a request of the session that is
+/// read only after this is refused. The journal does not name sessions: after a restart only the ids release.
+pub fn Engine.close_session(mut e: Engine, session: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin } {
+    if !e.closed_sessions.contains(session) {
+        if e.closed_sessions.len() >= MOST_CLOSED_SESSIONS { let _ = e.closed_sessions.remove(0) ?? "" }
+        e.closed_sessions.push(session.clone())
+    }
+    let mine: Option<str> = .Some(session.clone())
+    let waiting: Vec<u64> = []
+    for w in e.wants {
+        if w.session == mine { waiting.push(w.conn) }
+    }
+    for conn in waiting {
+        e.forget(conn)
+        e.answers.push(Answer { conn, reply: problem(409, "session_closed", "the session of this request has ended").reply() })
+    }
+    let holds: Vec<(str, str)> = []
+    for n in e.notes {
+        if n.session == mine && e.core.hold_at(n.id) is .Some(i) { holds.push((hold_name(n.id), e.core.holds[i].owner.clone())) }
+    }
+    let leases: Vec<(str, str)> = []
+    for p in e.procs {
+        if p.session == mine && p.reason.len() == 0 && e.core.job_at(p.lease) is .Some(i) { leases.push((lease_name(p.lease), e.core.jobs[i].owner.clone())) }
+    }
+    let released: u64 = 0
+    for h in holds {
+        released += try { let _ = e.release_hold(h.0, h.1)?; 1 } catch { Problem { .. } => 0 }
+    }
+    let stopping: u64 = 0
+    for l in leases {
+        stopping += try { let _ = e.release_lease(l.0, l.1, false, 0)?; 1 } catch { Problem { .. } => 0 }
+    }
+    audit("event=session.close reservations=$released leases=$stopping")
+    Reply { status: 200, body: "{\"reservations\":$released,\"leases\":$stopping}" }
 }
 
 priv fn finish(mut e: Engine, at: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, std.sys.Process, ballast.host.Darwin } {

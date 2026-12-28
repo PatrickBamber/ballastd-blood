@@ -46,7 +46,7 @@ priv fn track(mut all: Vec<Holding>, line: str) {
 
 priv fn endpoint_line(e: ballast.client.Endpoint) -> str {
     let token = if e.token is .Some(t) { ballast.client.quote(t) } else { "null" }
-    "{\"host\":${ballast.client.quote(e.host)},\"token\":$token}\n"
+    "{\"host\":${ballast.client.quote(e.host)},\"token\":$token,\"session\":${ballast.client.quote(e.session ?? "")}}\n"
 }
 
 priv fn endpoint_from(line: str) -> Option<ballast.client.Endpoint> {
@@ -56,6 +56,7 @@ priv fn endpoint_from(line: str) -> Option<ballast.client.Endpoint> {
     try {
         let e = ballast.client.parse_url("http://$host")?
         if ballast.client.member(m, "token").as_str() is .Some(t) { e.token = .Some(t.clone()) }
+        if ballast.client.member(m, "session").as_str() is .Some(id) && ballast.text.is_identifier(id) { e.session = .Some(id.clone()) }
         .Some(e)
     } catch {
         ballast.client.Trouble { .. } => .None,
@@ -88,13 +89,13 @@ priv fn start_helper(e: ballast.client.Endpoint) -> Option<std.sys.IoChild> need
 
 priv fn note(mut s: Session, tool: str, frees: str, answer: std.json.Value) {
     let line = if frees.len() > 0 { dropped_line(frees) } else if held(tool, answer) is .Some(h) { gained_line(h) } else { return }
-    if s.helpers.len() > 0 { s.helpers[0].write_all(std.bytes.of_str(line)) ?? () }
+    if s.helpers.len() > 0 && !s.over { s.helpers[0].write_all(std.bytes.of_str(line)) ?? () }
 }
 
 /// A helper that is not done in time is left to finish by itself.
 priv fn end_helper(move s: Session) needs { std.sys.Process } {
     for child in move s.helpers {
-        child.close_stdin()
+        if !s.over { child.close_stdin() }
         if (child.wait_within(HELPER_WAIT) ?? .None) is .Some(_) {
             (move child).abort()
         } else if (move child).detach() is .Err(left) {
@@ -116,8 +117,12 @@ priv fn take_input(mut inbox: std.bytes.Bytes) -> Option<str> needs { std.sys.St
     }
 }
 
+/// The daemon knows what it granted to the session even if the answer was lost. The ids serve a daemon without sessions.
 priv fn release(e: ballast.client.Endpoint, all: Vec<Holding>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let end = std.sys.Clock.now() + RELEASE_TIME
+    if e.session is .Some(id) {
+        try { let _ = ballast.client.send(e, "DELETE", "/sessions/$id", .None, CALL_TIMEOUT)? } catch { ballast.client.Trouble { .. } => {} }
+    }
     let kinds: Vec<str> = ["/reservations/", "/leases/"]
     for kind in kinds {
         for h in all {
@@ -183,9 +188,9 @@ test "holdings are gained and dropped by line" {
 }
 
 test "the endpoint passes through its line" {
-    let e = endpoint_from("{\"host\":\"127.0.0.1:17999\",\"token\":\"t\"}")
+    let e = endpoint_from("{\"host\":\"127.0.0.1:17999\",\"token\":\"t\",\"session\":\"s1\"}")
     assert e is .Some(_)
-    if e is .Some(x) { assert x.host == "127.0.0.1:17999" && (x.token ?? "") == "t" }
+    if e is .Some(x) { assert x.host == "127.0.0.1:17999" && (x.token ?? "") == "t" && (x.session ?? "") == "s1" }
     assert endpoint_from("{\"host\":\"example.org:1\",\"token\":null}") is .None
     assert endpoint_from("{\"host\":") is .None
 }
