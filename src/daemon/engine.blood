@@ -10,8 +10,6 @@ pub const SETTLE_TIME: u64 = 5000000000
 /// The time that the memory counters of a stopped workload need to show that it is gone, with a margin.
 const VERIFY_TIME: u64 = 2500000000
 const LAST_TRY: u64 = 20000000
-const MOST_SWAP_RATE: u64 = 104857600
-const LEAST_SWAP_ROOM: u64 = 8589934592
 pub const NEVER: u64 = 18446744073709551615
 pub const LAST_LOOK: u64 = 5000000000
 
@@ -496,14 +494,13 @@ pub fn Engine.sweep(mut e: Engine) needs { std.sys.Fs, std.sys.Clock, ballast.ho
 }
 
 /// The guard of macOS, which has no PSI. A figure that cannot be read refuses the admission.
-priv fn Engine.strained(mut e: Engine) -> Option<str> needs { std.sys.Clock, std.sys.Process, ballast.host.DynLib, ballast.host.Darwin } {
+fn Engine.strained(mut e: Engine) -> Option<str> needs { std.sys.Clock, std.sys.Process, ballast.host.DynLib, ballast.host.Darwin } {
     let now = std.sys.Clock.now()
     let seen = try {
-        let s = ballast.host.read_strain()?
-        e.swap_rate = e.swap_rate.next(now, s.swapped_out)
-        if s.reason is .None && e.swap_rate.rate >= MOST_SWAP_RATE { s.reason = .Some("macOS writes ${e.swap_rate.rate / 1048576} MiB/s to swap") }
-        if s.reason is .None && ballast.host.swap_room()? < LEAST_SWAP_ROOM { s.reason = .Some("less than 8 GiB of disk space is free for swap") }
-        s
+        let (counters, written) = ballast.host.read_strain()?
+        e.swap_rate = e.swap_rate.next(now, written)
+        let room = if e.cfg.limits.vm_free > 0 { ballast.host.swap_room()? } else { 0 }
+        ballast.host.strain_of(counters, written, e.swap_rate.rate, room, e.cfg.limits)
     } catch {
         ballast.host.ProbeError { detail } => ballast.host.Strain { reason: .Some("the memory pressure of this Mac cannot be read: $detail"), failed: true },
     }

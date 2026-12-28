@@ -485,11 +485,22 @@ pub fn Engine.ready_reply(e: Engine, now: u64) -> Reply {
     Reply { status: if ready { 200 } else { 503 }, body: (move j).done() }
 }
 
+/// Whether a plan can be carried out now, and the sentence that says so.
+priv fn verdict(fits: bool, blocked: Option<str>, short: str, names: str) -> (bool, str) {
+    if blocked is .Some(why) {
+        let both = if short.len() > 0 { "$short; " } else { "" }
+        return (false, "infeasible: ${both}admission blocked: $why")
+    }
+    let summary = if short.len() > 0 { "infeasible: $short" } else if names.len() > 0 { "feasible, evicting $names" } else { "feasible" }
+    (fits, summary)
+}
+
 pub fn Engine.plan_reply(mut e: Engine, spec: u64) -> Reply needs { std.sys.Fs, std.sys.Clock, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, std.sys.Process, ballast.host.Darwin } {
     e.sweep() ?? ()
     let need = e.cfg.specs[spec].pool_charge.clone()
     let plan = e.plan(need, e.cfg.specs[spec].priority, std.sys.Clock.now(), e.unnoticed())
     let good = e.plan_works(need, plan)
+    let why = e.thrashing()
     let short = ""
     let j = ballast.text.Json.new()
     j.open()
@@ -500,7 +511,7 @@ pub fn Engine.plan_reply(mut e: Engine, spec: u64) -> Reply needs { std.sys.Fs, 
     j.key("workload")
     j.text(e.cfg.specs[spec].name)
     j.key("feasible")
-    j.flag(good)
+    j.flag(verdict(good, why, "", "").0)
     j.key("needs_eviction")
     j.flag(plan.victims.len() > 0)
     j.key("victims")
@@ -544,8 +555,7 @@ pub fn Engine.plan_reply(mut e: Engine, spec: u64) -> Reply needs { std.sys.Fs, 
     }
     j.close_list()
     j.key("summary")
-    j.text(if short.len() > 0 { "infeasible: $short" } else if names.len() > 0 { "feasible, evicting $names" } else { "feasible" })
-    let why = e.thrashing()
+    j.text(verdict(good, why, short, names).1)
     j.key("thrashing")
     if e.has_guard() { j.flag(why is .Some(_)) } else { j.null() }
     j.key("thrash_reason")
@@ -554,4 +564,12 @@ pub fn Engine.plan_reply(mut e: Engine, spec: u64) -> Reply needs { std.sys.Fs, 
     j.maybe_text(e.sweep_error.clone())
     j.close()
     Reply { status: 200, body: (move j).done() }
+}
+
+test "a plan is infeasible when it is short or admission is blocked" {
+    assert verdict(true, .None, "", "") == (true, "feasible")
+    assert verdict(true, .None, "", "a, b") == (true, "feasible, evicting a, b")
+    assert verdict(false, .None, "pool: short", "a") == (false, "infeasible: pool: short")
+    assert verdict(true, .Some("why"), "", "a") == (false, "infeasible: admission blocked: why")
+    assert verdict(false, .Some("why"), "pool: short", "") == (false, "infeasible: pool: short; admission blocked: why")
 }

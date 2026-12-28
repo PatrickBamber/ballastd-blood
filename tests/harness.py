@@ -69,8 +69,8 @@ def workload(name, charge, extra="", argv=f'["{SLEEP}", "600"]'):
 
 
 class Daemon:
-    def __init__(self, kind, port, workloads, capacity=6 << 30, floor=1 << 30, fake=False, daemon="", api=""):
-        self.kind, self.port, self.fake = kind, port, fake
+    def __init__(self, kind, port, workloads, capacity=6 << 30, floor=1 << 30, fake=False, daemon="", api="", extra=()):
+        self.kind, self.port, self.fake, self.extra = kind, port, fake, list(extra)
         self.home = Path(tempfile.mkdtemp(prefix="bbtest-", dir=os.environ.get("BBTEST_DIR")))
         self.config = self.home / "ballastd.toml"
         links = ("links = false\n" if kind == "python" else "") + api
@@ -83,7 +83,7 @@ class Daemon:
 
     def argv(self):
         base = [BLOOD if self.kind == "blood" else PYTHON, "serve", "--config", str(self.config)]
-        return base + (["--fake"] if self.fake else [])
+        return base + (["--fake"] if self.fake else []) + self.extra
 
     def spawn(self, tokens):
         env = {**os.environ, **tokens}
