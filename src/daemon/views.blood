@@ -1,6 +1,6 @@
 namespace ballast.daemon
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 
 pub fn phase_name(p: ballast.core.Phase) -> str {
     match p {
@@ -313,6 +313,54 @@ pub fn Engine.stale(e: Engine, now: u64) -> bool {
     e.swept_at == 0 || now > e.swept_at + 3 * e.cfg.sweep
 }
 
+priv fn write_psi(mut j: ballast.text.Json, e: Engine) {
+    j.open()
+    j.key("enabled")
+    j.flag(e.cfg.psi_guard)
+    let some = if e.pressure is .Some(p) { p.some_avg10 } else { 0.0 }
+    let full = if e.pressure is .Some(p) { p.full_avg10 } else { 0.0 }
+    j.key("thrashing")
+    j.flag(e.cfg.psi_guard && (some >= 50.0 || full >= 20.0))
+    j.raw("\"reason\":null")
+    j.key("some_avg10")
+    j.float(some)
+    j.key("full_avg10")
+    j.float(full)
+    j.raw("\"some_limit\":50.0,\"full_limit\":20.0,\"level\":null,\"available_percent\":null,\"errors\":[]")
+    j.close()
+}
+
+/// macOS has no PSI, so its figures are null here, never 0.
+priv fn write_strain(mut j: ballast.text.Json, e: Engine) {
+    let level: Option<str> = .None
+    let percent: Option<u64> = .None
+    let reason: Option<str> = .None
+    let failed = false
+    if e.strain is .Some(s) {
+        if s.level.len() > 0 { level = .Some(s.level.clone()) }
+        percent = s.percent
+        reason = s.reason.clone()
+        failed = s.failed
+    }
+    j.open()
+    j.key("enabled")
+    j.flag(e.cfg.psi_guard)
+    j.key("thrashing")
+    if e.cfg.psi_guard { j.flag(reason is .Some(_)) } else { j.null() }
+    j.key("reason")
+    j.maybe_text(reason.clone())
+    j.raw("\"some_avg10\":null,\"full_avg10\":null,\"some_limit\":null,\"full_limit\":null")
+    j.key("level")
+    j.maybe_text(level)
+    j.key("available_percent")
+    j.maybe_num(percent)
+    j.key("errors")
+    j.open_list()
+    if failed && reason is .Some(why) { j.text(why) }
+    j.close_list()
+    j.close()
+}
+
 pub fn Engine.status_text(e: Engine, now: u64) -> str {
     let j = ballast.text.Json.new()
     j.open()
@@ -361,20 +409,7 @@ pub fn Engine.status_text(e: Engine, now: u64) -> str {
     j.key("inconsistent")
     if e.journal.broken { j.text("the journal could not be written") } else { j.null() }
     j.key("psi")
-    j.open()
-    j.key("enabled")
-    j.flag(e.cfg.psi_guard)
-    let some = if e.pressure is .Some(p) { p.some_avg10 } else { 0.0 }
-    let full = if e.pressure is .Some(p) { p.full_avg10 } else { 0.0 }
-    j.key("thrashing")
-    j.flag(e.cfg.psi_guard && (some >= 50.0 || full >= 20.0))
-    j.raw("\"reason\":null")
-    j.key("some_avg10")
-    j.float(some)
-    j.key("full_avg10")
-    j.float(full)
-    j.raw("\"some_limit\":50.0,\"full_limit\":20.0,\"level\":null,\"available_percent\":null,\"errors\":[]")
-    j.close()
+    if ballast.host.is_macos() && !e.is_fake() { write_strain(mut j, e) } else { write_psi(mut j, e) }
     j.key("recovery")
     j.open_list()
     for r in e.recovered { j.text(r) }
@@ -442,7 +477,7 @@ pub fn Engine.ready_reply(e: Engine, now: u64) -> Reply {
     Reply { status: if ready { 200 } else { 503 }, body: (move j).done() }
 }
 
-pub fn Engine.plan_reply(mut e: Engine, spec: u64) -> Reply needs { std.sys.Fs, std.sys.Clock, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship } {
+pub fn Engine.plan_reply(mut e: Engine, spec: u64) -> Reply needs { std.sys.Fs, std.sys.Clock, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, std.sys.Process, ballast.host.Darwin } {
     e.sweep() ?? ()
     let need = e.cfg.specs[spec].pool_charge.clone()
     let plan = e.plan(need, e.cfg.specs[spec].priority, std.sys.Clock.now(), e.unnoticed())

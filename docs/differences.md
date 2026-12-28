@@ -39,6 +39,10 @@ in `tests` put both daemons and both clients through the same steps.
   the longest `stop_grace_s` of the possible victims plus 2.5 s. With a shorter `admission_timeout_s` it stops them at once.
 - **SIGTERM and SIGINT** stop every workload, each within its `stop_grace_s`, then log `event=daemon.stop` and exit with 0. Reservations are kept. Python leaves
   its workloads to the service manager and adopts those that still run; here that happens only after a crash. Give the unit a `TimeoutStopSec` above the longest `stop_grace_s` plus 5 s.
+- **Restart by systemd 258 and later.** After a crash with `KillMode=process`, while a workload still runs, systemd fails to start the unit again:
+  `Failed to spawn executor: Device or resource busy`. This was seen on Ubuntu 26.04. The likely reason is that systemd starts the new process in the top cgroup of the unit, which the kernel
+  refuses while the memory controller is enabled there. The daemon has no way round it yet, so continuous integration tests the restart on Ubuntu 24.04.
+- **Audit log.** A request that has to wait in the queue is logged as `event=request.queued` with its owner and the length of the queue.
 - **`/ready`** calls the store `journal v1`. **405** names every method of a route in `allow`.
 
 ## One memory, one reservation
@@ -79,3 +83,28 @@ then owes more than it needs to, which errs towards less admission. GPU memory i
 cgroup and name that cgroup.
 
 What remains: the counters of the kernel can lag by up to about 2 s, and they are read one after another. While memory is allocated or moves, a figure can be off until a later sweep.
+
+## macOS
+
+macOS has no cgroups, no PSI and no systemd. This is what takes their place on Apple Silicon.
+
+| | Linux | macOS |
+|---|---|---|
+| Available memory | `MemAvailable` | The lowest of three: free, speculative and the larger of inactive and purgeable pages; free, purgeable and file-backed pages; `kern.memorystatus_level` percent of `hw.memsize`. The same as in Python |
+| Pressure that stops admissions | PSI `some` 50, `full` 20 | The level of the kernel is not normal, 60 % of the compressor segments, swap of half the memory, 8 swap files, 100 MiB/s written to swap, or less than 8 GiB free for swap: the defaults of Python. `psi_guard = false` turns it off. The PSI fields of `/status` are null, `level` and `available_percent` are set |
+| Boot | `boot_id` | `kern.bootsessionuuid` |
+| A workload is | A cgroup | A session and process group, named by the pid and the start time of its first process |
+| Memory of a workload | `memory.current` less file cache | What its largest process holds: the lower of resident memory and physical footprint. Python takes the resident memory |
+| Memory of a reserved process | `Pss_Anon` | The lower of resident memory and physical footprint |
+| `reserve --cgroup` | Measured | Refused with 422 |
+| `reserve ... -- COMMAND` | In a scope of its own | The process of COMMAND is measured, without its children |
+| GPU memory | NVML | Not measured by itself. What a process does not show as resident stays charged |
+
+A figure that is missing, repeated or malformed is an error. The sweep then fails, or the admission is refused; it is never read as 0.
+
+**Which group is it?** A group id can be used again once the group is empty. The daemon therefore keeps the first process of a workload unreaped until no other member is left, so `ps` may show it
+as a zombie for that time. After a restart it is no longer the parent. Then the group counts as the workload's while its first process is there with the recorded start time, or
+while a member that was seen in it before still is. If nothing proves it either way, the charge stays and nothing is signalled.
+
+**Less exact than Linux.** Only the largest process of a workload is credited, since forked processes share pages and macOS counts them in each. For the same reason a process and a child
+that it forked cannot both be the target of a reservation. A child that has called `exec` has a memory of its own and can. Two children of one parent can, and pages they still share count for both. A process that leaves the group of its workload is not stopped with it.

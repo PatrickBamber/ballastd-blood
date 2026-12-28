@@ -36,6 +36,12 @@ priv fn replay(mut e: Engine, record: str) fails { StoreError } {
         for _ in charge { used.push(0) }
         e.core.redo(.Grant(ballast.core.Job { lease: id, owner: str_of(v, "owner") ?? "", phase: .Starting, charge, used, armed: num_of(v, "armed"), renewed: num_of(v, "renewed"), ttl: num_of(v, "ttl"), idle: num_of(v, "idle") }))
         e.procs.push(Proc { lease: id, wid: str_of(v, "wid") ?? "", spec: at, scope: str_of(v, "scope") ?? "" })
+    } else if kind == "proc" {
+        if e.proc_at(id) is .Some(at) {
+            e.procs[at].pid = num_of(v, "pid").to_u32()
+            e.procs[at].ticks = num_of(v, "ticks")
+            e.procs[at].scope = ballast.host.group_scope(e.procs[at].pid, e.procs[at].ticks)
+        }
     } else if kind == "run" {
         if e.proc_at(id) is .Some(at) {
             e.procs[at].pid = num_of(v, "pid").to_u32()
@@ -70,7 +76,7 @@ priv fn replay(mut e: Engine, record: str) fails { StoreError } {
     }
 }
 
-pub fn Engine.recover(mut e: Engine, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { StoreError } {
+pub fn Engine.recover(mut e: Engine, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin } fails { StoreError } {
     let records = Journal.read(path)?
     let boot = ""
     for r in records {
@@ -93,7 +99,7 @@ pub fn Engine.recover(mut e: Engine, path: str) needs { std.sys.Fs, std.sys.Cloc
         let alive = if e.is_fake() {
             true
         } else {
-            (ballast.host.scope_state(p.scope) ?? ballast.host.ScopeState.Pinned) == ballast.host.ScopeState.Populated
+            (ballast.host.scope_state(p.scope, []) ?? ballast.host.ScopeState.Pinned) == ballast.host.ScopeState.Populated
         }
         if e.core.adopts(p.lease, alive) {
             e.recovered.push("adopted ${p.wid}")
@@ -121,7 +127,9 @@ priv fn delegate(group: str) needs { std.sys.Fs } fails { ballast.host.ProbeErro
     ballast.host.put("$base/cgroup.subtree_control", "+memory")?
 }
 
+/// On macOS a workload is a process group and there is no parent to prepare: `cgroup_parent` has no effect.
 pub fn prepare_scopes(parent: str) -> str needs { std.sys.Fs } fails { ballast.host.ProbeError } {
+    if ballast.host.is_macos() { return "" }
     let top = parent.clone()
     if parent == "auto" {
         let own = ballast.host.own_cgroup()?

@@ -101,7 +101,8 @@ priv fn kib(text: str, name: str) -> u64 fails { ProbeError } {
     n * 1024
 }
 
-pub fn read_memory() -> Memory needs { std.sys.Fs } fails { ProbeError } {
+pub fn read_memory() -> Memory needs { std.sys.Fs, std.sys.Process } fails { ProbeError } {
+    if is_macos() { return read_mac_memory()? }
     let text = slurp("/proc/meminfo")?
     Memory {
         total: kib(text, "MemTotal")?
@@ -131,11 +132,14 @@ pub fn read_pressure() -> Pressure needs { std.sys.Fs } fails { ProbeError } {
     Pressure { some_avg10: avg10(text, "some")?, full_avg10: avg10(text, "full")? }
 }
 
-pub fn read_boot_id() -> str needs { std.sys.Fs } fails { ProbeError } {
+pub fn read_boot_id() -> str needs { std.sys.Fs, std.sys.Process } fails { ProbeError } {
+    if is_macos() { return read_boot_session()? }
     slurp("/proc/sys/kernel/random/boot_id")?.trim()
 }
 
+/// A Mac has no cgroups, so no process is in one.
 pub fn cgroup_of(pid: u32) -> Option<str> needs { std.sys.Fs } fails { ProbeError } {
+    if is_macos() { return .None }
     let .Some(text) = slurp_or_gone("/proc/$pid/cgroup")? else { return .None }
     for line in text.lines() {
         if line.starts_with("0::") { return .Some(line[3..].clone()) }
@@ -151,7 +155,9 @@ pub fn own_cgroup() -> str needs { std.sys.Fs } fails { ProbeError } {
     fail ProbeError { detail: "no cgroup v2 hierarchy" }
 }
 
-pub fn start_ticks(pid: u32) -> Option<u64> needs { std.sys.Fs } fails { ProbeError } {
+/// With the pid this names one process: the start time in clock ticks on Linux and in microseconds on macOS.
+pub fn start_ticks(pid: u32) -> Option<u64> needs { std.sys.Fs, DynLib, Darwin } fails { ProbeError } {
+    if is_macos() { return if being(pid)? is .Some(b) && !b.zombie { .Some(b.born) } else { .None } }
     let .Some(text) = slurp_or_gone("/proc/$pid/stat")? else { return .None }
     ticks_in(text)?
 }
@@ -168,25 +174,32 @@ priv fn ticks_in(text: str) -> Option<u64> fails { ProbeError } {
     .Some(count(parts[19])?)
 }
 
-pub fn process_memory(pid: u32, ticks: u64) -> Option<u64> needs { std.sys.Fs } fails { ProbeError } {
+pub fn process_memory(pid: u32, ticks: u64) -> Option<u64> needs { std.sys.Fs, DynLib, Darwin } fails { ProbeError } {
+    if is_macos() {
+        let used = own_memory(pid)?
+        return if start_ticks(pid)? == .Some(ticks) { used } else { .None }
+    }
     let text = slurp_or_gone("/proc/$pid/smaps_rollup") ?? return .None
     if start_ticks(pid)? != .Some(ticks) { return .None }
     let .Some(rows) = text else { return .None }
     if field(rows, "Pss_Anon") is .Some(kib) { .Some(kib * 1024) } else { .None }
 }
 
-pub fn leader_of(pid: u32) -> Option<u32> needs { std.sys.Fs } fails { ProbeError } {
+pub fn leader_of(pid: u32) -> Option<u32> needs { std.sys.Fs, DynLib, Darwin } fails { ProbeError } {
+    if is_macos() { return if start_ticks(pid)? is .Some(_) { .Some(pid) } else { .None } }
     let .Some(text) = slurp_or_gone("/proc/$pid/status")? else { return .None }
     let leader = field(text, "Tgid") ?? fail ProbeError { detail: "process $pid has no thread group" }
     .Some(leader.to_u32())
 }
 
-pub fn scope_anon(scope: str) -> u64 needs { std.sys.Fs } fails { ProbeError } {
+pub fn scope_anon(scope: str, seen: Vec<Being>) -> u64 needs { std.sys.Fs, DynLib, Darwin } fails { ProbeError } {
+    if is_macos() { return group_memory(look_at_group(scope, seen)?)? }
     let .Some(stat) = slurp_or_gone("$CGROUP_ROOT$scope/memory.stat")? else { return 0 }
     field(stat, "anon") ?? fail ProbeError { detail: "$scope has no anon counter" }
 }
 
 pub fn scope_inode(scope: str) -> u64 needs { std.sys.Fs } fails { ProbeError } {
+    if is_macos() { fail ProbeError { detail: "macOS has no cgroups" } }
     let seen = std.sys.Fs.stat("$CGROUP_ROOT$scope") ?? fail ProbeError { detail: "cannot read $scope" }
     seen.inode
 }
@@ -208,7 +221,12 @@ pub fn in_scope(group: str, scope: str) -> bool {
     group == scope || (group.len() > scope.len() && group.starts_with(scope) && group.byte(scope.len()) == '/')
 }
 
-pub fn read_scope(scope: str) -> ScopeMemory needs { std.sys.Fs } fails { ProbeError } {
+/// `seen` are the members of the last look. Only macOS needs them, to prove that a process group is still the same.
+pub fn read_scope(scope: str, seen: Vec<Being>) -> ScopeMemory needs { std.sys.Fs, DynLib, Darwin } fails { ProbeError } {
+    if is_macos() {
+        let group = look_at_group(scope, seen)?
+        return ScopeMemory { working_set: group_memory(group)?, populated: group.members.len() > 0, removed: group.members.len() == 0 }
+    }
     let base = "$CGROUP_ROOT$scope"
     let gone = ScopeMemory { working_set: 0, populated: false, removed: true }
     let .Some(events) = slurp_or_gone("$base/cgroup.events")? else { return gone }
@@ -227,7 +245,13 @@ pub fn read_limit(scope: str) -> Option<u64> needs { std.sys.Fs } fails { ProbeE
     if text.trim() == "max" { .None } else { .Some(count(text)?) }
 }
 
-pub fn scope_state(scope: str) -> ScopeState needs { std.sys.Fs } fails { ProbeError } {
+/// A process group is gone with its last member. One that cannot be told from a later group with its id is `Pinned`: its
+/// memory stays charged and nothing is sent to it.
+pub fn scope_state(scope: str, seen: Vec<Being>) -> ScopeState needs { std.sys.Fs, DynLib, Darwin } fails { ProbeError } {
+    if is_macos() {
+        let group = look_at_group(scope, seen)?
+        return if group.members.len() == 0 { .Removed } else if group.proven { .Populated } else { .Pinned }
+    }
     let base = "$CGROUP_ROOT$scope"
     let .Some(events) = slurp_or_gone("$base/cgroup.events")? else { return .Removed }
     let populated = field(events, "populated") ?? fail ProbeError { detail: "$scope has no populated flag" }
@@ -240,8 +264,12 @@ pub fn scope_state(scope: str) -> ScopeState needs { std.sys.Fs } fails { ProbeE
     if anon + shmem + locked + swap > 0 { .Pinned } else { .Released }
 }
 
-pub fn scope_pids(scope: str) -> Vec<u32> needs { std.sys.Fs } fails { ProbeError } {
+pub fn scope_pids(scope: str) -> Vec<u32> needs { std.sys.Fs, DynLib, Darwin } fails { ProbeError } {
     let out: Vec<u32> = []
+    if is_macos() {
+        for m in look_at_group(scope, [])?.members { out.push(m.pid) }
+        return out
+    }
     let .Some(text) = slurp_or_gone("$CGROUP_ROOT$scope/cgroup.procs")? else { return out }
     for line in text.lines() {
         if line.len() > 0 { out.push(count(line)?.to_u32()) }
