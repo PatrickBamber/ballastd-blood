@@ -1,6 +1,23 @@
-# ballastd-blood
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
+    <img alt="ballastd-blood" src="docs/assets/banner-light.svg" width="100%">
+  </picture>
+</p>
 
-A native implementation of the core of ballastd in the [Blood](https://github.com/anomalyco/blood) language.
+<p align="center">
+  A native implementation of the core of ballastd in the <a href="https://github.com/anomalyco/blood">Blood</a> language.
+  It hands out leases and memory reservations to parallel AI coding agents and local models, and admits new work only when it fits above a safety floor.
+</p>
+
+<p align="center">
+  <a href="https://github.com/PatrickBamber/ballastd-blood/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/PatrickBamber/ballastd-blood/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/PatrickBamber/ballastd-blood/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/PatrickBamber/ballastd-blood?style=flat"></a>
+  <a href="LICENSE"><img alt="Licence: Apache-2.0" src="https://img.shields.io/badge/licence-Apache--2.0-blue?style=flat"></a>
+  <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.25" src="https://img.shields.io/badge/blood-0.0.25-b7413e?style=flat"></a>
+</p>
+
 Parallel AI coding agents (Claude Code, Codex and similar) and local models compete for memory on a machine where
 CPU and GPU share it. The daemon hands out leases and memory reservations for that work, and it admits new work
 only when it fits above a safety floor.
@@ -8,6 +25,68 @@ only when it fits above a safety floor.
 It runs on Linux, on macOS with Apple Silicon and natively on Windows. The binary reports version 0.2.0 on every platform.
 
 This is an experiment. Blood is pre-alpha software (0.0.25 here). Use the Python ballastd for real work.
+
+## Quick start
+
+1. Build the binary for your platform: [Linux](#build-and-check-on-linux), [macOS](#build-and-check-on-macos) or
+   [Windows](#build-and-check-on-windows).
+2. Start the daemon with your own configuration file, then use the client commands. On Linux:
+
+```sh
+export BALLASTD_MUTATE_TOKEN=$(openssl rand -hex 32)
+systemd-run --user -p Delegate=yes -p DelegateSubgroup=supervisor -E BALLASTD_MUTATE_TOKEN \
+  "$PWD/build/ballastd-blood" serve --config /absolute/path/ballastd.toml --port 18091
+
+export BALLAST_URL=http://127.0.0.1:18091
+build/ballastd-blood status
+build/ballastd-blood reserve 4GiB -- ./render
+build/ballastd-blood run my-model -- ./client
+build/ballastd-blood mcp
+```
+
+`my-model` stands for a workload that the configuration names. The macOS command and the `--fake` mode are under [Run](#run).
+
+## How a request is admitted
+
+```mermaid
+flowchart TD
+    A["Client command or MCP call"] --> B{"Bearer token valid?"}
+    B -- "no" --> R["Refuse"]
+    B -- "yes" --> C["Read memory telemetry"]
+    C --> D{"Fits above the safety floor?"}
+    D -- "yes" --> E["Write the grant to the journal"]
+    E --> F["Lease: launch the workload<br/>Reservation: hold the memory"]
+    D -- "no" --> G{"May it wait, and has the queue room?"}
+    G -- "yes" --> H["Queue, first come first served"]
+    H -- "look again" --> C
+    G -- "no" --> R
+```
+
+- There is one queue per shared pool, and at most `api.queue_limit` (64) requests wait. A request behind another for the same pool does not overtake it.
+- A request may wait while its `wait_s` lasts, or while memory is already being freed for it.
+- To make room, the daemon may stop running workloads, but none with a higher priority than the request and none that the configuration
+  sets to `evictable = false`.
+- The journal is flushed before an answer says that something was granted.
+
+The protection of each step is in [docs/security.md](docs/security.md).
+
+## Compared with the Python ballastd
+
+The reference is ballastd at tag `v0.6.3`.
+
+| Area | Python ballastd | ballastd-blood |
+|---|---|---|
+| Core routes, their JSON and status codes | Reference | The same |
+| Dashboard, tray, metrics and history | Yes | Not here |
+| Docker workloads and readiness probes | Yes | Not here |
+| Auto Optimise | Yes | Not here |
+| MCP server | stdio and HTTP | stdio only, without `doctor` and the Auto Optimise tools |
+| Bearer token | Can serve loopback without one | Always required |
+| Store | SQLite | Append-only journal with a checksum on each record |
+| Requests that wait for memory | No queue at `v0.6.3`, each looks again by itself | One queue per shared pool, first come first served |
+
+A configuration that uses a missing feature is refused; it is not ignored. The full list is in
+[docs/differences.md](docs/differences.md).
 
 ## Benchmarks
 
