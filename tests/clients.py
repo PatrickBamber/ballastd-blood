@@ -176,6 +176,12 @@ def mcp_tools(d):
         got = subprocess.run([CLIENTS[client], "mcp"], input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n', env=env(d), capture_output=True, text=True, timeout=20)
         out.append({t["name"]: t for t in json.loads(got.stdout)["result"]["tools"]})
     assert len(out[0]) == 9
+    theirs = out[1]
+    assert theirs["release_reservation"]["annotations"]["destructiveHint"] is True
+    theirs["release_reservation"]["annotations"]["destructiveHint"] = False
+    waits = "it first waits that long for room"
+    assert waits + "." in theirs["reserve_memory"]["description"]
+    theirs["reserve_memory"]["description"] = theirs["reserve_memory"]["description"].replace(waits, waits + " or for the memory pressure to end")
     for name, tool in out[0].items():
         assert tool == out[1][name], name
 
