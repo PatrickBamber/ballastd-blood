@@ -10,8 +10,8 @@
 
 ## Platform support
 
-Main supports Linux, macOS on Apple Silicon and Windows. Linux is released as `v0.1.0`. macOS and Windows are not tagged or released:
-they landed without a version bump or a tag, so a binary built from main reports 0.2.0.
+Main supports Linux, macOS on Apple Silicon and Windows. `v0.1.0` was for Linux only. Version 0.3.0 covers all three platforms.
+Version 0.2.0 was never tagged; builds of main reported it before 0.3.0.
 
 ## Development setup
 

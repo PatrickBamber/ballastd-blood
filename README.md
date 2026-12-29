@@ -22,7 +22,8 @@ Parallel AI coding agents (Claude Code, Codex and similar) and local models comp
 CPU and GPU share it. The daemon hands out leases and memory reservations for that work, and it admits new work
 only when it fits above a safety floor.
 
-It runs on Linux, on macOS with Apple Silicon and natively on Windows. The binary reports version 0.2.0 on every platform.
+It runs on Linux, on macOS with Apple Silicon and natively on Windows. The binary reports version 0.3.0 on every platform.
+What changed in each version is in [CHANGELOG.md](CHANGELOG.md).
 
 This is an experiment. Blood is pre-alpha software (0.0.25 here). Use the Python ballastd for real work.
 
@@ -113,10 +114,10 @@ The full method, percentiles and limits are in [REPORT.md](REPORT.md).
 | Version | Platform | State |
 |---|---|---|
 | v0.1.0 | Linux | [Released](https://github.com/PatrickBamber/ballastd-blood/releases/tag/v0.1.0) |
-| v0.2.0 | macOS with Apple Silicon | Merged on main, not tagged or released, [pull request #1](https://github.com/PatrickBamber/ballastd-blood/pull/1) |
-| v0.3.0 | Windows | Merged on main, not tagged or released, [pull request #4](https://github.com/PatrickBamber/ballastd-blood/pull/4) |
+| v0.2.0 | macOS with Apple Silicon | Never tagged, part of v0.3.0, [pull request #1](https://github.com/PatrickBamber/ballastd-blood/pull/1) |
+| v0.3.0 | Windows | Current version, [pull request #4](https://github.com/PatrickBamber/ballastd-blood/pull/4) |
 
-Platform support landed without a version bump or a tag, so a binary built from main reports 0.2.0.
+Version 0.2.0 was never tagged. Builds of main reported it before 0.3.0, on all three platforms.
 
 ## Live dogfooding
 
