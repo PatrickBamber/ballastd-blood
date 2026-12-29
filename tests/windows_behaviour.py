@@ -315,6 +315,53 @@ def unreadable_pressure_refuses():
             assert d.call("POST", "/reservations", {"size": "64MiB", "owner": "a"})[0] == 201
 
 
+def a_request_waits_until_the_pressure_ends():
+    with simulated(reads(60.0)) as (d, path), ThreadPoolExecutor(1) as other:
+        began = time.monotonic()
+        later = other.submit(d.call, "POST", "/reservations", {"size": "64MiB", "owner": "b", "wait_s": 20})
+        time.sleep(0.8)
+        assert not later.done(), later.result()
+        for where, body in (("/reservations", {"size": "64MiB", "owner": "a"}), ("/leases", {"workload": "small", "owner": "a"})):
+            asked = time.monotonic()
+            code, got = d.call("POST", where, body)
+            assert code == 503 and got["error"]["code"] == "memory_thrashing" and time.monotonic() - asked < 0.5, got
+        set_pressure(path, reads(1.0))
+        assert later.result()[0] == 201, later.result()
+        assert 0.8 < time.monotonic() - began < 5
+
+
+def a_wait_for_the_pressure_ends_at_its_deadline():
+    with simulated(reads(0.0, 30.0)) as (d, _):
+        began = time.monotonic()
+        code, got = d.call("POST", "/reservations", {"size": "64MiB", "owner": "b", "wait_s": 1})
+        took = time.monotonic() - began
+        assert code == 503 and got["error"]["code"] == "memory_thrashing", got
+        assert 0.9 < took < 2.5, took
+
+
+def a_new_request_is_admitted_as_soon_as_the_pressure_ends():
+    with simulated(reads(60.0)) as (d, path), ThreadPoolExecutor(1) as other:
+        for turn in range(6):
+            set_pressure(path, reads(60.0))
+            later = other.submit(d.call, "POST", "/reservations", {"size": "64MiB", "owner": f"b{turn}", "wait_s": 20})
+            until("the request to wait", lambda: f"event=request.queued owner=b{turn} " in (d.home / "log").read_text())
+            time.sleep(0.04 * turn)
+            set_pressure(path, reads(1.0))
+            code, got = d.call("POST", "/reservations", {"size": "64MiB", "owner": "a"})
+            assert code == 201, (turn, got)
+            assert later.result()[0] == 201, later.result()
+
+
+def a_bad_target_is_refused_under_pressure():
+    with simulated(reads(1.0)) as (d, path):
+        body = {"size": "64MiB", "owner": "a", "pid": os.getpid()}
+        assert d.call("POST", "/reservations", body)[0] == 201
+        set_pressure(path, reads(60.0))
+        began = time.monotonic()
+        code, got = d.call("POST", "/reservations", {**body, "owner": "b", "wait_s": 5})
+        assert code == 422 and time.monotonic() - began < 2, got
+
+
 def assert_hints(tools):
     """Only a release that stops workloads is destructive. A tool that only reads never is."""
     assert {t["name"] for t in tools if t["annotations"]["destructiveHint"]} == {"release_lease", "drain"}, tools
@@ -622,6 +669,10 @@ TESTS = [
     pid_attribution,
     mcp_does_not_block,
     unreadable_pressure_refuses,
+    a_request_waits_until_the_pressure_ends,
+    a_wait_for_the_pressure_ends_at_its_deadline,
+    a_new_request_is_admitted_as_soon_as_the_pressure_ends,
+    a_bad_target_is_refused_under_pressure,
 ]
 
 

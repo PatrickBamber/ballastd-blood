@@ -10,6 +10,7 @@ pub const SETTLE_TIME: u64 = 5000000000
 /// The time that the memory counters of a stopped workload need to show that it is gone, with a margin.
 const VERIFY_TIME: u64 = 2500000000
 const LAST_TRY: u64 = 20000000
+const STRAIN_LIFE: u64 = 200000000
 const MOST_CLOSED_SESSIONS: u64 = 65536
 const LONGEST_PATIENCE: u64 = 60000000000
 const SESSION_MARGIN: u64 = 60000000000
@@ -196,6 +197,8 @@ pub struct Engine {
     pressure: Option<ballast.host.Pressure> = .None
     pressure_error: Option<str> = .None
     strain: Option<ballast.host.Strain> = .None
+    strained_at: u64 = 0
+    held_back: bool = false
     swap_rate: SwapRate = SwapRate {}
     gpu_problem: Option<str> = .None
     sweep_error: Option<str> = .None
@@ -508,9 +511,11 @@ pub fn Engine.sweep(mut e: Engine) needs { std.sys.Fs, std.sys.Clock, ballast.ho
     e.swept_wall = std.time.format_rfc3339(std.sys.Clock.wall())
 }
 
-/// The guard of macOS, which has no PSI. A figure that cannot be read refuses the admission.
+/// The guard of macOS, which has no PSI. A figure that cannot be read refuses the admission. A reading starts two
+/// programs, so all requests that wait share one for `STRAIN_LIFE`.
 fn Engine.strained(mut e: Engine) -> Option<str> needs { std.sys.Clock, std.sys.Process, ballast.host.DynLib, ballast.host.Darwin } {
     let now = std.sys.Clock.now()
+    if e.strained_at > 0 && now < e.strained_at + STRAIN_LIFE && e.strain is .Some(last) { return last.reason.clone() }
     let seen = try {
         let (counters, written) = ballast.host.read_strain()?
         e.swap_rate = e.swap_rate.next(now, written)
@@ -521,6 +526,7 @@ fn Engine.strained(mut e: Engine) -> Option<str> needs { std.sys.Clock, std.sys.
     }
     let why = seen.reason.clone()
     e.strain = .Some(seen)
+    e.strained_at = std.sys.Clock.now()
     why
 }
 
@@ -1208,7 +1214,22 @@ priv fn attempt(mut e: Engine, mut w: Want) -> Option<Reply> needs { std.sys.Fs,
     }
     if w.target is .None && (w.cgroup is .Some(_) || w.pid is .Some(_)) { w.target = .Some(resolve(w.cgroup, w.pid)?) }
     if e.core.draining { fail e.refused(.Draining, label, w.owner) }
-    admit_under(e.thrashing())?
+    let pressure = e.thrashing()
+    if pressure is .Some(_) && w.patience > std.sys.Clock.now() {
+        if !w.queued {
+            if w.target is .Some(target) { e.refuse_overlap(target, w.ticket)? }
+            try {
+                e.core.enqueue(ballast.core.Ticket { id: w.ticket, need: w.need.clone(), deadline: w.patience })?
+            } catch {
+                r => fail e.refused(r, label, w.owner),
+            }
+            w.queued = true
+        }
+        if w.victims.len() == 0 { w.deadline = w.patience }
+        e.held_back = true
+        return .None
+    }
+    admit_under(pressure)?
     e.sweep()?
     if w.target is .Some(target) { e.refuse_overlap(target, w.ticket)? }
     let now = std.sys.Clock.now()
@@ -1289,7 +1310,12 @@ priv fn attempt(mut e: Engine, mut w: Want) -> Option<Reply> needs { std.sys.Fs,
     }
 }
 
+/// Requests that waited only for the guard go first once it admits again, so that they do not stand in the way of a new one.
 pub fn Engine.ask(mut e: Engine, move w: Want) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin } {
+    if e.held_back && e.thrashing() is .None {
+        e.held_back = false
+        e.pump(true)
+    }
     let want = move w
     want.ticket = e.core.issue(salt())
     want.looked = std.sys.Clock.now()

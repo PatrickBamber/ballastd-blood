@@ -2278,6 +2278,78 @@ def an_unreadable_pressure_is_ignored_without_the_guard(port):
         assert reserve(d, "64MiB")[0] == 201 and d.call("GET", "/status")[1]["psi"]["thrashing"] is False
 
 
+def waits_for_the_pressure(port, fake):
+    with simulated(port, reads(60.0), fake) as (d, path), ThreadPoolExecutor(1) as other:
+        began = time.monotonic()
+        later = other.submit(reserve, d, "64MiB", "b", wait_s=20)
+        queued(d, "b")
+        assert not later.done(), later.result()
+        for status, body in (acquire(d, "small"), reserve(d, "64MiB")):
+            assert status == 503 and body["error"]["code"] == "memory_thrashing", body
+        set_pressure(path, reads(1.0))
+        assert later.result()[0] == 201, later.result()
+        assert time.monotonic() - began < 10
+
+
+@own
+def a_request_waits_until_the_simulated_pressure_ends(port):
+    waits_for_the_pressure(port, True)
+
+
+@own
+@linux("macOS has no PSI")
+def a_request_waits_until_the_pressure_ends(port):
+    waits_for_the_pressure(port, False)
+
+
+@own
+def a_wait_for_the_pressure_ends_at_its_deadline(port):
+    with simulated(port, reads(0.0, 30.0)) as (d, _):
+        began = time.monotonic()
+        status, body = reserve(d, "64MiB", "b", wait_s=1)
+        took = time.monotonic() - began
+        assert (status, body["error"]["code"]) == (503, "memory_thrashing"), body
+        assert 0.9 < took < 2.5, took
+
+
+@own
+@macos("the limits are of the guard of macOS")
+def a_request_on_a_blocked_mac_waits_for_its_time(port):
+    with roomy(port, '[advanced]\nmacos_vm_free_bytes = "1PiB"\n') as d:
+        began = time.monotonic()
+        status, body = reserve(d, "64MiB", "b", wait_s=1)
+        took = time.monotonic() - began
+        assert (status, body["error"]["code"]) == (503, "memory_thrashing"), body
+        assert 0.9 < took < 4, took
+
+
+@own
+def a_new_request_is_admitted_as_soon_as_the_pressure_ends(port):
+    with simulated(port, reads(60.0)) as (d, path), ThreadPoolExecutor(1) as other:
+        for turn in range(6):
+            set_pressure(path, reads(60.0))
+            later = other.submit(reserve, d, "64MiB", f"b{turn}", wait_s=20)
+            queued(d, f"b{turn}")
+            time.sleep(0.04 * turn)
+            set_pressure(path, reads(1.0))
+            status, body = reserve(d, "64MiB")
+            assert status == 201, (turn, body)
+            assert later.result()[0] == 201, later.result()
+
+
+@own
+def requests_that_wait_for_the_pressure_keep_their_order(port):
+    with simulated(port, reads(60.0)) as (d, path), ThreadPoolExecutor(2) as other:
+        first = other.submit(reserve, d, "60GiB", "b", wait_s=20)
+        queued(d, "b")
+        second = other.submit(reserve, d, "60GiB", "c", wait_s=2)
+        queued(d, "c")
+        set_pressure(path, reads(0.0))
+        assert first.result()[0] == 201, first.result()
+        status, body = second.result()
+        assert (status, body["error"]["code"]) == (409, "insufficient_memory"), body
+
+
 def attempt(item):
     number, test = item
     try:

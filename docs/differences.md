@@ -39,6 +39,7 @@ in `tests` put both daemons and both clients through the same steps.
   on every system; without it a fake daemon has none. Otherwise macOS and Windows ignore it.
 - **`wait_s`.** A request that has stopped nobody when its `wait_s` is over is refused, even if the memory has come free since, and stops nobody later. Memory that is already being freed for it by then extends the wait
   to at most `admission_timeout_s`; a request behind another in the queue gets no such extension.
+  A request with `wait_s` also waits in the queue while the pressure guard refuses. If the guard still refuses when `wait_s` is over, the answer is 503 `memory_thrashing`. Without `wait_s`, and for a lease, that answer comes at once.
 - **Memory of an exited workload.** When it could change who is stopped, a request waits up to 5 s for it before it stops anybody, but only as long as `admission_timeout_s` still covers
   the longest `stop_grace_s` of the possible victims plus 2.5 s. With a shorter `admission_timeout_s` it stops them at once.
 - **SIGTERM and SIGINT** stop every workload, each within its `stop_grace_s`, then log `event=daemon.stop` and exit with 0. Reservations are kept. Python leaves
