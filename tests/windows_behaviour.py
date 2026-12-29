@@ -255,7 +255,9 @@ def mcp_session():
             got = ask("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
             assert got["serverInfo"]["name"] == "ballastd", got
             p.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
-            names = {t["name"] for t in ask("tools/list", {})["tools"]}
+            tools = ask("tools/list", {})["tools"]
+            names = {t["name"] for t in tools}
+            assert_hints(tools)
             assert {"reserve_memory", "get_status", "release_reservation", "acquire_lease", "release_lease"} <= names, names
             hold = tool("reserve_memory", owner="a", size="64MiB")["reservation"]["reservation_id"]
             assert [r["reservation_id"] for r in tool("get_status")["reservations"]] == [hold]
@@ -311,6 +313,12 @@ def unreadable_pressure_refuses():
             assert psi["thrashing"] is True and psi["some_avg10"] is None and "cannot be read" in psi["reason"] and psi["errors"] == [psi["reason"]], psi
             set_pressure(path, reads(0.0))
             assert d.call("POST", "/reservations", {"size": "64MiB", "owner": "a"})[0] == 201
+
+
+def assert_hints(tools):
+    """Only a release that stops workloads is destructive. A tool that only reads never is."""
+    assert {t["name"] for t in tools if t["annotations"]["destructiveHint"]} == {"release_lease", "drain"}, tools
+    assert {t["name"] for t in tools if t["annotations"]["readOnlyHint"]} == {"get_status", "plan_workload", "list_reservations"}, tools
 
 
 def release_kills_tree():

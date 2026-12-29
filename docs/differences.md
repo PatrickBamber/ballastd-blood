@@ -49,6 +49,7 @@ in `tests` put both daemons and both clients through the same steps.
 - **Audit log.** A request that has to wait in the queue is logged as `event=request.queued` with its owner and the length of the queue.
 - **`/ready`** calls the store `journal v1`. **405** names every method of a route in `allow`.
 
+- **MCP hints.** `release_reservation` has `destructiveHint` false, since it only gives back a reservation of the caller. Only `release_lease`, which stops a workload, and `drain` are marked as destructive.
 - **MCP disconnect.** When the client of `mcp` goes away, a helper process releases the reservations and leases that this session made and still holds. Calls get 2 s more once input has ended.
   The requests of `mcp` carry a random id in the header `ballastd-session`, and `DELETE /sessions/ID` (mutate scope) ends all that was granted under it, even if the answer never arrived.
   The daemon then refuses requests for memory with that id (`session_closed`) for 2 min longer than the longest wait for memory, however many sessions end meanwhile.
