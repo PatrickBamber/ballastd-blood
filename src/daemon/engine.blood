@@ -194,6 +194,7 @@ pub struct Engine {
     self_path: str
     memory: Option<ballast.host.Memory> = .None
     pressure: Option<ballast.host.Pressure> = .None
+    pressure_error: Option<str> = .None
     strain: Option<ballast.host.Strain> = .None
     swap_rate: SwapRate = SwapRate {}
     gpu_problem: Option<str> = .None
@@ -523,10 +524,19 @@ fn Engine.strained(mut e: Engine) -> Option<str> needs { std.sys.Clock, std.sys.
     why
 }
 
-pub fn Engine.thrashing(mut e: Engine) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ballast.host.DynLib, ballast.host.Darwin } {
-    if !e.has_guard() || e.is_fake() { return .None }
-    if ballast.host.is_macos() { return e.strained() }
-    let p = ballast.host.read_pressure() ?? return .None
+/// The guard of Linux. A figure that cannot be read refuses the admission.
+fn Engine.squeezed(mut e: Engine, path: str) -> Option<str> needs { std.sys.Fs } {
+    e.pressure = .None
+    e.pressure_error = .None
+    let p = try {
+        ballast.host.read_pressure(path)?
+    } catch {
+        ballast.host.ProbeError { detail } => {
+            let why = "the memory pressure of this host cannot be read: $detail"
+            e.pressure_error = .Some(why.clone())
+            return .Some(why)
+        },
+    }
     let some = p.some_avg10
     let full = p.full_avg10
     e.pressure = .Some(p)
@@ -537,6 +547,14 @@ pub fn Engine.thrashing(mut e: Engine) -> Option<str> needs { std.sys.Fs, std.sy
     } else {
         .None
     }
+}
+
+/// A fake daemon has no pressure unless `psi_path` names a file that simulates it.
+pub fn Engine.thrashing(mut e: Engine) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ballast.host.DynLib, ballast.host.Darwin } {
+    if !e.has_guard() || (e.is_fake() && e.cfg.psi_path is .None) { return .None }
+    if ballast.host.is_macos() && !e.is_fake() { return e.strained() }
+    let path = e.cfg.psi_path.clone() ?? "/proc/pressure/memory"
+    e.squeezed(path)
 }
 
 pub fn sources(plan: Plan, pool: u64) -> str {

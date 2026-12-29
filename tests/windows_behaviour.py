@@ -272,6 +272,47 @@ def mcp_session():
                 p.wait(10)
 
 
+def reads(some, full=0.0):
+    """What the kernel writes to /proc/pressure/memory, with these figures."""
+    return f"some avg10={some} avg60=0.00 avg300=0.00 total=1\nfull avg10={full} avg60=0.00 avg300=0.00 total=1\n"
+
+
+@contextmanager
+def simulated(text):
+    """A fake daemon whose guard reads its pressure from a file that the test writes."""
+    with scratch() as files:
+        path = files / "pressure"
+        if text is not None:
+            path.write_text(text, newline="\n")
+        with Daemon([program()], fake=True, daemon=f"psi_path = '{path}'\n", capacity=6 << 30, floor=1 << 30) as d:
+            yield d, path
+
+
+def set_pressure(path, text):
+    new = path.with_name("next")
+    new.write_text(text, newline="\n")
+    for _ in range(100):
+        try:
+            os.replace(new, path)
+            return
+        except PermissionError:
+            time.sleep(0.01)
+    raise AssertionError("the pressure file stays in use")
+
+
+def unreadable_pressure_refuses():
+    for text in (None, "", "some avg10=0.00\n", reads("nan"), reads(0.0, "x")):
+        with simulated(text) as (d, path):
+            for where, body in (("/reservations", {"size": "64MiB", "owner": "a"}), ("/leases", {"workload": "small", "owner": "a"})):
+                status_code, got = d.call("POST", where, body)
+                assert status_code == 503 and got["error"]["code"] == "memory_thrashing" and "cannot be read" in got["error"]["message"], (text, got)
+            assert d.call("POST", "/plan", {"workload": "small"})[1]["feasible"] is False
+            psi = status(d)["psi"]
+            assert psi["thrashing"] is True and psi["some_avg10"] is None and "cannot be read" in psi["reason"] and psi["errors"] == [psi["reason"]], psi
+            set_pressure(path, reads(0.0))
+            assert d.call("POST", "/reservations", {"size": "64MiB", "owner": "a"})[0] == 201
+
+
 def release_kills_tree():
     with scratch() as files, Daemon([program("--pids", str(files / "pids"))]) as d:
         got = acquire(d)
@@ -572,6 +613,7 @@ TESTS = [
     journal_compacts,
     pid_attribution,
     mcp_does_not_block,
+    unreadable_pressure_refuses,
 ]
 
 

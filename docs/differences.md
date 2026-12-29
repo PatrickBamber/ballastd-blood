@@ -33,6 +33,10 @@ in `tests` put both daemons and both clients through the same steps.
 - **Releasing what has exited.** `DELETE /leases/{id}` by its owner answers 200 with `state` `exited`, `already_exited` true, `outcome`, `exit_code` and `signal` when the workload had
   already ended by itself, as often as it is asked, and so does the MCP tool `release_lease`.
   The answer comes as soon as the exit status is known. Memory that the workload left behind, such as a file in `/dev/shm`, stays charged until it is free. The daemon remembers the last 256 endings until it stops. After that, and for a lease that never was, the answer is 404 `unknown_lease`.
+- **Pressure that cannot be read.** On Linux the guard reads `/proc/pressure/memory`. When that file is missing, cannot be read or has no valid figure, each admission is refused with 503 `memory_thrashing`,
+  as on macOS, and `psi` of `/status` gives the reason. Python admits. A kernel without PSI therefore admits nothing until `psi_guard = false` in `[daemon]` turns the guard off.
+- **`psi_path`.** This key of `[daemon]` names another file to read instead, by its absolute path, for example where a container mounts the `/proc` of its host. With `serve --fake` it simulates pressure
+  on every system; without it a fake daemon has none. Otherwise macOS and Windows ignore it.
 - **`wait_s`.** A request that has stopped nobody when its `wait_s` is over is refused, even if the memory has come free since, and stops nobody later. Memory that is already being freed for it by then extends the wait
   to at most `admission_timeout_s`; a request behind another in the queue gets no such extension.
 - **Memory of an exited workload.** When it could change who is stopped, a request waits up to 5 s for it before it stops anybody, but only as long as `admission_timeout_s` still covers

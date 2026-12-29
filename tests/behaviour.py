@@ -2225,6 +2225,59 @@ def a_closed_session_stays_closed_however_many_close_after_it(port):
         assert reserve(d, "64MiB", "late")[0] == 201
 
 
+def reads(some, full=0.0):
+    """What the kernel writes to /proc/pressure/memory, with these figures."""
+    return f"some avg10={some} avg60=0.00 avg300=0.00 total=1\nfull avg10={full} avg60=0.00 avg300=0.00 total=1\n"
+
+
+@contextlib.contextmanager
+def simulated(port, text, fake=True):
+    """A daemon whose guard reads its pressure from a file that the test writes."""
+    with tempfile.TemporaryDirectory(prefix="bbpsi-") as files:
+        path = Path(files) / "pressure"
+        if text is not None:
+            path.write_text(text)
+        extra = {"fake": True} if fake else {}
+        with roomy(port, daemon=f'psi_path = "{path}"', **extra) as d:
+            yield d, path
+
+
+def set_pressure(path, text):
+    new = path.with_name("next")
+    new.write_text(text)
+    new.replace(path)
+
+
+def refuses_what_it_cannot_read(port, fake):
+    for text in (None, "", "some avg10=0.00\n", reads("nan"), reads(0.0, "x")):
+        with simulated(port, text, fake) as (d, path):
+            for status, body in (acquire(d, "small"), reserve(d, "64MiB")):
+                assert status == 503 and body["error"]["code"] == "memory_thrashing" and "cannot be read" in body["error"]["message"], (text, body)
+            assert d.call("POST", "/plan", {"workload": "small"}, fresh=True)[1]["feasible"] is False
+            psi = d.call("GET", "/status", fresh=True)[1]["psi"]
+            assert psi["thrashing"] is True and psi["some_avg10"] is None and "cannot be read" in psi["reason"] and psi["errors"] == [psi["reason"]], psi
+            set_pressure(path, reads(0.0))
+            assert reserve(d, "64MiB")[0] == 201
+
+
+@own
+def a_simulated_pressure_that_cannot_be_read_refuses(port):
+    refuses_what_it_cannot_read(port, True)
+
+
+@own
+@linux("macOS has no PSI")
+def a_pressure_that_cannot_be_read_refuses(port):
+    refuses_what_it_cannot_read(port, False)
+
+
+@own
+@linux("macOS has no PSI")
+def an_unreadable_pressure_is_ignored_without_the_guard(port):
+    with roomy(port, daemon='psi_path = "/nonexistent/pressure"\npsi_guard = false') as d:
+        assert reserve(d, "64MiB")[0] == 201 and d.call("GET", "/status")[1]["psi"]["thrashing"] is False
+
+
 def attempt(item):
     number, test = item
     try:

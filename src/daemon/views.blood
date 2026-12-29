@@ -320,13 +320,18 @@ priv fn write_psi(mut j: ballast.text.Json, e: Engine) {
     let some = if e.pressure is .Some(p) { p.some_avg10 } else { 0.0 }
     let full = if e.pressure is .Some(p) { p.full_avg10 } else { 0.0 }
     j.key("thrashing")
-    j.flag(e.cfg.psi_guard && (some >= 50.0 || full >= 20.0))
-    j.raw("\"reason\":null")
+    j.flag(e.cfg.psi_guard && (some >= 50.0 || full >= 20.0 || e.pressure_error is .Some(_)))
+    j.key("reason")
+    j.maybe_text(e.pressure_error.clone())
     j.key("some_avg10")
-    j.float(some)
+    if e.pressure_error is .Some(_) { j.null() } else { j.float(some) }
     j.key("full_avg10")
-    j.float(full)
-    j.raw("\"some_limit\":50.0,\"full_limit\":20.0,\"level\":null,\"available_percent\":null,\"errors\":[]")
+    if e.pressure_error is .Some(_) { j.null() } else { j.float(full) }
+    j.raw("\"some_limit\":50.0,\"full_limit\":20.0,\"level\":null,\"available_percent\":null")
+    j.key("errors")
+    j.open_list()
+    if e.pressure_error is .Some(why) { j.text(why) }
+    j.close_list()
     j.close()
 }
 

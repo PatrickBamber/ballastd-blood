@@ -83,7 +83,7 @@ host = {host}
 port = {port}
 [daemon]
 driver = 'process'
-sweep_interval_s = 0.5
+{daemon}sweep_interval_s = 0.5
 reap_interval_s = 1.0
 [[topology.pools]]
 id = 'unified'
@@ -98,17 +98,18 @@ pool = 'unified'
 
 
 class Daemon:
-    def __init__(self, workloads=(), capacity=1 << 50, floor=0, host="127.0.0.1"):
+    def __init__(self, workloads=(), capacity=1 << 50, floor=0, host="127.0.0.1", daemon="", fake=False):
         self.port = free_port()
+        self.fake = fake
         self.home = Path(tempfile.mkdtemp(prefix="bbwin-", dir=os.environ.get("BBTEST_DIR")))
         self.config = self.home / "ballastd.toml"
-        head = HEAD.format(host=literal(host), port=self.port, capacity=capacity, floor=floor)
+        head = HEAD.format(host=literal(host), port=self.port, capacity=capacity, floor=floor, daemon=daemon)
         self.config.write_text(head + "".join(workloads), encoding="utf-8")
         self.process = None
         self.pid = None
 
     def argv(self):
-        return [BLOOD, "serve", "--config", str(self.config)]
+        return [BLOOD, "serve", "--config", str(self.config)] + (["--fake"] if self.fake else [])
 
     def env(self, **more):
         clean = {k: v for k, v in os.environ.items() if "BALLAST" not in k.upper()}

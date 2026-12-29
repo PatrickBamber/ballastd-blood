@@ -35,6 +35,7 @@ pub struct Config {
     admission: u64 = 120000000000
     cooldown: u64 = 60000000000
     psi_guard: bool = true
+    psi_path: Option<str> = .None
     limits: ballast.host.StrainLimits = ballast.host.StrainLimits {}
     queue_limit: u64 = 64
     pools: Vec<PoolConfig> = []
@@ -314,7 +315,7 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
     let api = table_of(root, "api")
     known(api, "api", ["host", "port", "allowed_origins", "links", "links_dir", "queue_limit"])?
     let daemon = table_of(root, "daemon")
-    known(daemon, "daemon", ["display_name", "driver", "cgroup_parent", "sweep_interval_s", "reap_interval_s", "admission_timeout_s", "eviction_cooldown_s", "idle_after_s", "optimise_policy", "psi_guard"])?
+    known(daemon, "daemon", ["display_name", "driver", "cgroup_parent", "sweep_interval_s", "reap_interval_s", "admission_timeout_s", "eviction_cooldown_s", "idle_after_s", "optimise_policy", "psi_guard", "psi_path"])?
     let port = api.get_int("port") ?? 7433
     if port < 1 || port > 65535 { fail bad("api.port must be 1 to 65535") }
     let limit = api.get_int("queue_limit") ?? 64
@@ -323,6 +324,8 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
     if driver != "process" && driver != "fake" { fail bad("daemon.driver: only process and fake are supported") }
     let parent = text_of(daemon, "daemon", "cgroup_parent")? ?? "/ballast"
     if parent != "auto" && (!parent.starts_with("/") || parent.contains("..")) { fail bad("daemon.cgroup_parent must be auto or an absolute cgroup path") }
+    let psi_path = text_of(daemon, "daemon", "psi_path")?
+    if psi_path is .Some(p) && !ballast.host.is_absolute(p) { fail bad("daemon.psi_path must be an absolute path") }
     let c = Config {
         state_dir: need_text(root, "config", "state_dir")?
         host: text_of(api, "api", "host")? ?? "127.0.0.1"
@@ -336,6 +339,7 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
         admission: seconds_of(daemon, "daemon", "admission_timeout_s", 120000000000)?
         cooldown: if (daemon.get_float("eviction_cooldown_s") ?? 1.0) == 0.0 || (daemon.get_int("eviction_cooldown_s") ?? 1) == 0 { 0 } else { seconds_of(daemon, "daemon", "eviction_cooldown_s", 60000000000)? }
         psi_guard: daemon.get_bool("psi_guard") ?? true
+        psi_path
         queue_limit: limit.to_u64()
     }
     if root.get("advanced") is .Some(advanced) { c.limits = read_limits(advanced, c.limits)? }
@@ -380,6 +384,13 @@ priv fn refuses_override(pair: str) -> bool {
     } catch {
         ConfigError { .. } => true
     }
+}
+
+test "the path of the pressure file is absolute" {
+    assert parse_config(SMALL)?.psi_path is .None
+    let path = if ballast.host.is_windows() { "C:/pressure" } else { "/pressure" }
+    assert parse_config("$SMALL[daemon]\npsi_path = \"$path\"\n")?.psi_path == .Some(path)
+    assert refuses_config("[daemon]\npsi_path = \"pressure\"\n") && refuses_config("[daemon]\npsi_path = 1\n")
 }
 
 test "the limits of the guard of macOS have defaults and can be set" {

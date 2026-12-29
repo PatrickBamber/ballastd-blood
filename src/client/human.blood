@@ -137,6 +137,9 @@ pub fn status_text(d: std.json.Value) -> str {
     if truth(psi, "enabled") {
         let limit = if known(psi, "some_limit") { " starts_stop_at=${text_of(psi, "some_limit")}" } else { "" }
         out.push("psi: some.avg10=${text_of(psi, "some_avg10")} full.avg10=${text_of(psi, "full_avg10")} thrashing=${python_bool(psi, "thrashing")}$limit")
+        for why in items_of(psi, "errors") {
+            if why.as_str() is .Some(text) { out.push("GUARD FAILING, nothing is admitted: $text") }
+        }
     } else {
         out.push("psi: guard disabled")
     }

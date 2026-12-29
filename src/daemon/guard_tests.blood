@@ -59,6 +59,16 @@ test "the guard of a Mac refuses at the warning and the critical level only" {
     }
 }
 
+test "the guard of Linux refuses when the pressure cannot be read, and shows why" {
+    provide { std.sys.Fs.Empty } {
+        let e = engine_of()?
+        e.pressure = .Some(ballast.host.Pressure { some_avg10: 1.0, full_avg10: 1.0 })
+        let blocked: (u64, str) = try { admit_under(e.squeezed("/proc/pressure/memory"))?; (0, "") } catch { Problem { status, code, .. } => (status.to_u64(), code.clone()) }
+        assert blocked == (503, "memory_thrashing")
+        assert e.pressure is .None && e.pressure_error is .Some(_)
+    }
+}
+
 test "an admission on a Mac under pressure fails with memory_thrashing" {
     provide { std.Unsafe, std.sys.Clock.Fixed, std.sys.Fs.Empty, std.sys.Stdio.Null } {
         let levels: [u64; 2] = [2, 4]
