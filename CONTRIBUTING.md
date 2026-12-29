@@ -10,8 +10,8 @@
 
 ## Platform support
 
-Main supports Linux, macOS on Apple Silicon and Windows. `v0.1.0` was for Linux only. Version 0.3.0 covers all three platforms.
-Version 0.2.0 was never tagged; builds of main reported it before 0.3.0.
+Main supports Linux, macOS on Apple Silicon and Windows. `v0.1.0` was for Linux only. Version 0.3.1 covers all three platforms.
+Versions 0.2.0 and 0.3.0 were never tagged; builds of main reported 0.2.0.
 
 ## Development setup
 
@@ -29,10 +29,13 @@ bash scripts/hygiene.sh
 bash scripts/hygiene.sh --history
 bash scripts/docs-check.sh
 bash scripts/install-smoke.sh build/ballastd-blood
+python3 scripts/package.py build/ballastd-blood dist
 ```
 
 The hygiene script can also check for private names. Put one extended regular expression per line in
 `~/.config/ballast/hygiene-denylist.txt`, or set `BALLAST_HYGIENE_DENYLIST` to another file. Without that file the script skips this check.
+
+`package.py` packs the binary with `LICENSE`, `NOTICE` and `licenses/blood-MIT.txt`. Give a binary to others only in such an archive.
 
 On Windows the steps are in [docs/windows.md](docs/windows.md), and the smoke script is:
 

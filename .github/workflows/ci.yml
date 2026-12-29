@@ -91,6 +91,15 @@ jobs:
           python3 spec/mutants.py | tee mutants.log
           grep -q '^59 of 59 mutants caught$' mutants.log
 
+      - name: Package with the licence texts
+        run: python3 scripts/package.py build/ballastd-blood dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ballastd-blood-linux-x86_64
+          path: dist/
+          if-no-files-found: error
+
       - name: bandage v0.2.1
         if: ${{ !cancelled() }}
         timeout-minutes: 5
@@ -268,6 +277,15 @@ jobs:
 
       - name: Behaviour
         run: python3 tests/behaviour.py blood
+
+      - name: Package with the licence texts
+        run: python3 scripts/package.py build/ballastd-blood dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ballastd-blood-macos-arm64
+          path: dist/
+          if-no-files-found: error
 
       - name: bandage v0.2.1
         if: ${{ !cancelled() }}

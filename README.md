@@ -22,7 +22,7 @@ Parallel AI coding agents (Claude Code, Codex and similar) and local models comp
 CPU and GPU share it. The daemon hands out leases and memory reservations for that work, and it admits new work
 only when it fits above a safety floor.
 
-It runs on Linux, on macOS with Apple Silicon and natively on Windows. The binary reports version 0.3.0 on every platform.
+It runs on Linux, on macOS with Apple Silicon and natively on Windows. The binary reports version 0.3.1 on every platform.
 What changed in each version is in [CHANGELOG.md](CHANGELOG.md).
 
 This is an experiment. Blood is pre-alpha software (0.0.25 here). Use the Python ballastd for real work.
@@ -65,6 +65,8 @@ flowchart TD
 
 - There is one queue per shared pool, and at most `api.queue_limit` (64) requests wait. A request behind another for the same pool does not overtake it.
 - A request may wait while its `wait_s` lasts, or while memory is already being freed for it.
+- On Linux and macOS a guard refuses new work while the system is short of memory, or when its pressure cannot be read. A reservation with `wait_s` waits
+  for the guard too, and gets `memory_thrashing` only when that time is over.
 - To make room, the daemon may stop running workloads, but none with a higher priority than the request and none that the configuration
   sets to `evictable = false`.
 - The journal is flushed before an answer says that something was granted.
@@ -114,10 +116,18 @@ The full method, percentiles and limits are in [REPORT.md](REPORT.md).
 | Version | Platform | State |
 |---|---|---|
 | v0.1.0 | Linux | [Released](https://github.com/PatrickBamber/ballastd-blood/releases/tag/v0.1.0) |
-| v0.2.0 | macOS with Apple Silicon | Never tagged, part of v0.3.0, [pull request #1](https://github.com/PatrickBamber/ballastd-blood/pull/1) |
-| v0.3.0 | Windows | Current version, [pull request #4](https://github.com/PatrickBamber/ballastd-blood/pull/4) |
+| v0.2.0 | macOS with Apple Silicon | Never tagged, part of v0.3.1, [pull request #1](https://github.com/PatrickBamber/ballastd-blood/pull/1) |
+| v0.3.0 | Windows | Never tagged, part of v0.3.1, [pull request #4](https://github.com/PatrickBamber/ballastd-blood/pull/4) |
+| v0.3.1 | All three | Current version, see the [changelog](CHANGELOG.md) |
 
-Version 0.2.0 was never tagged. Builds of main reported it before 0.3.0, on all three platforms.
+Versions 0.2.0 and 0.3.0 were never tagged. Builds of main reported 0.2.0, on all three platforms.
+
+## Known limits
+
+- Windows has no figure for memory pressure, so the pressure guard is off there. Admission still keeps the safety floor.
+- On Linux without `/proc/pressure/memory`, nothing is admitted until `psi_guard = false` in `[daemon]` turns the guard off.
+- Only reservations take `wait_s`. A lease is refused at once while the pressure guard refuses.
+- Security limits are in [docs/security.md](docs/security.md#known-limits).
 
 ## Live dogfooding
 
@@ -248,4 +258,5 @@ What macOS cannot do as Linux does is in [docs/differences.md](docs/differences.
 
 ## Licence
 
-Apache-2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache-2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). The Blood toolchain is MIT, see [licenses/blood-MIT.txt](licenses/blood-MIT.txt).
+`python3 scripts/package.py build/ballastd-blood dist` packs a binary together with these texts.
