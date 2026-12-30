@@ -33,7 +33,7 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.
             provide { ballast.host.WindowsFs } {
                 if !is_serve(args) { return client(args) }
                 provide { ballast.host.DynLib, ballast.host.Kinship, ballast.daemon.Reap } {
-                    // Unavoidable: serve is shared code that names the by-address calls to NVML and macOS, and Blood 0.0.27 has no safe API for those.
+                    // Unavoidable: serve is shared code that names the by-address calls to NVML and macOS, and Blood 0.0.28 has no safe API for those.
                     provide { std.Unsafe } { provide { ballast.host.NvmlCall, ballast.host.Darwin } { serve(args) } }
                 }
             }
@@ -44,7 +44,7 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.
     }
     if !is_serve(args) { return client(args) }
     provide { ballast.host.DynLib, ballast.host.Kinship, ballast.daemon.Reap } {
-        // Unavoidable: NVML GPU memory and macOS memory are read by calls by address, and Blood 0.0.27 has no safe API for those.
+        // Unavoidable: NVML GPU memory and macOS memory are read by calls by address, and Blood 0.0.28 has no safe API for those.
         provide { std.Unsafe } { provide { ballast.host.NvmlCall, ballast.host.Darwin } { serve(args) } }
     }
 }

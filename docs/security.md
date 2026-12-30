@@ -27,4 +27,4 @@ To reach the daemon from another machine, put Tailscale in front of it.
 - A valid token can hold a connection for each waiting request, up to the queue limit.
 - `--token` on a command line is visible to other users of the machine. Prefer the environment.
 - The journal's checksum finds damage. It does not stop someone who can write the file.
-- Blood 0.0.27 is pre-alpha: its compiler and standard library have had no independent audit.
+- Blood 0.0.28 is pre-alpha: its compiler and standard library have had no independent audit.

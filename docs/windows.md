@@ -6,7 +6,7 @@ daemon measures. On an older one a sweep fails with `probe_error`, and nothing i
 
 ## Build and test
 
-The build needs Blood 0.0.27, Clang 16 or newer with `lld-link`, the MSVC libraries and a Windows SDK. `LIB` must name the
+The build needs Blood 0.0.28, Clang 16 or newer with `lld-link`, the MSVC libraries and a Windows SDK. `LIB` must name the
 library directories, as it does in the x64 Native Tools prompt.
 
 ```powershell
