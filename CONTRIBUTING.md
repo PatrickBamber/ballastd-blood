@@ -31,6 +31,9 @@ bash scripts/docs-check.sh
 bash scripts/install-smoke.sh build/ballastd-blood
 ```
 
+The hygiene script can also check for private names. Put one extended regular expression per line in
+`~/.config/ballast/hygiene-denylist.txt`, or set `BALLAST_HYGIENE_DENYLIST` to another file. Without that file the script skips this check.
+
 On Windows the steps are in [docs/windows.md](docs/windows.md), and the smoke script is:
 
 ```powershell

@@ -2,7 +2,7 @@
 # Repository hygiene for CI and for the pre-publish audit.
 # Scans every tracked file, binary files included, and checks licence, notices and commit identity.
 # GitHub commits a merge made on its site as noreply@github.com. That address may commit, but not be an author.
-# Each pattern uses a bracket expression so that this script does not match itself.
+# Each built-in pattern uses a bracket expression so that this script does not match itself.
 set -uo pipefail
 history=0
 allow_shallow=0
@@ -23,9 +23,28 @@ rule() { labels+=("$1"); patterns+=("$2"); }
 rule "no personal email addresses" '@gmai[l]\.com'
 rule "no personal paths" '/User[s]/[A-Za-z]|/hom[e]/[a-z]|[A-Za-z]:\\User[s]|[A-Za-z]:\\wor[k]'
 rule "no LAN or tailnet addresses" '(^|[^0-9.])(100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+|192\.16[8]\.[0-9]+\.[0-9]+|10\.[0-9]+\.[0-9]+\.[0-9]+|17[2]\.(1[6-9]|2[0-9]|3[01])\.[0-9]+\.[0-9]+)|fd7a:115c:a1e[0]:'
-rule "no confidential organisation names" '***REMOVED***|***REMOVED***|***REMOVED***'
-rule "no machine names" '***REMOVED***|***REMOVED***|***REMOVED***|***REMOVED***'
 rule "no keys or tokens" 'gh[pousr]_[A-Za-z0-9]{20,}|github_pa[t]_[A-Za-z0-9_]{20,}|s[k]-[A-Za-z0-9]{20,}|s[k]-(ant|proj)-[A-Za-z0-9_-]{20,}|xo[x][a-z]-[A-Za-z0-9-]{10,}|AIz[a][0-9A-Za-z_-]{35}|AKI[A][0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KE[Y]'
+
+# Private names stay out of this public file. They come from a local file with one extended regular expression per line.
+# Findings name only the entry number, never the pattern or the text that matched.
+load_denylist() {
+  local file="${BALLAST_HYGIENE_DENYLIST:-}" line number=0 rc
+  if [ -z "$file" ]; then
+    file="${HOME:-}/.config/ballast/hygiene-denylist.txt"
+    if [ ! -e "$file" ]; then echo "private denylist not configured; skipping private-name check"; return; fi
+  fi
+  if [ ! -f "$file" ] || [ ! -r "$file" ]; then echo "FAIL the private denylist is not a readable file" >&2; exit 2; fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    number=$((number + 1))
+    line="${line%$'\r'}"
+    case "$line" in ''|'#'*) continue ;; esac
+    rc=0
+    grep -q -E -e "$line" 2>/dev/null <<< '' || rc=$?
+    if [ "$rc" != 1 ]; then echo "FAIL private denylist line $number is not valid or matches an empty line" >&2; exit 2; fi
+    rule "private denylist entry $number" "$line"
+  done < "$file"
+}
+load_denylist
 
 raw_data='\.(csv|tsv|jsonl|ndjson|parquet)$'
 email='[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
