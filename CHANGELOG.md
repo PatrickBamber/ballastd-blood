@@ -22,7 +22,7 @@ Everything since `v0.1.0`, with what was prepared as 0.3.0.
 
 - `release_reservation` is no longer marked as destructive in the MCP tool list. It only gives back a reservation of the caller.
 - `wait_s` now also waits while the memory pressure guard refuses. The request keeps its place in the queue until the guard admits again. It gets `memory_thrashing` only
-  when `wait_s` is over. Before, it got that answer at once.
+  when `wait_s` is over. Before, it got that answer at once. Pressure does not shorten the longer wait of a request for which memory is already being freed.
 - On Linux the pressure guard now refuses with `memory_thrashing` when `/proc/pressure/memory` cannot be read or has no valid figure, as on macOS. Before, it admitted.
   **On a kernel without PSI, set `psi_guard = false` in `[daemon]`, or nothing is admitted.**
 - `plan_workload` no longer says `feasible: true` when the pressure guard would refuse the lease. It now says `feasible: false`, and the summary says why.

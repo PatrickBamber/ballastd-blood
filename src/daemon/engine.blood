@@ -1225,7 +1225,8 @@ priv fn attempt(mut e: Engine, mut w: Want) -> Option<Reply> needs { std.sys.Fs,
             }
             w.queued = true
         }
-        if w.victims.len() == 0 { w.deadline = w.patience }
+        // The deadline may be later already, while memory is being freed for this request. The pressure must not cut that short.
+        if w.victims.len() == 0 && w.deadline < w.patience { w.deadline = w.patience }
         e.held_back = true
         return .None
     }

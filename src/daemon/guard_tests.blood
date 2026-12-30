@@ -79,6 +79,9 @@ test "a request waits in the queue while the guard refuses, but only as long as 
             assert attempt(mut e, mut patient)? is .None
             assert attempt(mut e, mut patient)? is .None
             assert patient.queued && patient.deadline == SECOND && e.core.queue.len() == 1
+            patient.deadline = 5 * SECOND
+            assert attempt(mut e, mut patient)? is .None
+            assert patient.deadline == 5 * SECOND
             let hasty = Want { ticket: 2, conn: 2, is_lease: false, owner: "b", need: [1048576u64].to_vec(), since: 0 }
             let refused = try { let _ = attempt(mut e, mut hasty)?; "" } catch { Problem { code, .. } => code.clone() }
             assert refused == "memory_thrashing" && !hasty.queued && e.core.queue.len() == 1
