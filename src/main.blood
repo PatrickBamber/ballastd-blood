@@ -30,7 +30,7 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.
     if std.os.target() is .Windows {
         return provide { ballast.host.Win32 } {
             if args.len() > 0 && args[0] == "enter" { return ballast.host.send_break(args) }
-            // Unsafe is needed only because the shared dispatch also needs NvmlCall and Darwin, which call by address.
+            // Unavoidable: dispatch is shared, so it names the NVML and macOS memory reads here too, and Blood 0.0.27 has no safe API for calls by address.
             provide { std.Unsafe } {
                 provide { ballast.host.WindowsFs, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin, ballast.daemon.Reap } { dispatch(args) }
             }
@@ -39,7 +39,7 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.
     if args.len() > 0 && args[0] == "enter" {
         return provide { std.sys.ProcSys, ballast.daemon.EnterSys } { ballast.daemon.enter(args) }
     }
-    // Unsafe is needed because NvmlCall and Darwin call functions by the address that dlsym returned.
+    // Unavoidable: NVML GPU memory and macOS memory are read by calls by address, and Blood 0.0.27 has no safe API for those.
     provide { std.Unsafe } {
         provide { ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin, ballast.daemon.Reap } { dispatch(args) }
     }

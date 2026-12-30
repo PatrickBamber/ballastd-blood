@@ -258,12 +258,16 @@ What macOS cannot do as Linux does is in [docs/differences.md](docs/differences.
 
 ## Security notes
 
-- **Native code:** `ffi` in `package.blood` lists the operating system functions that the daemon calls. Blood's permissions do not limit them.
-- **Unsafe:** `src/main.blood` grants `std.Unsafe` once for Windows and once for the other systems. NVML and the macOS process functions
-  are called by the address that `dlsym` returns, and Blood allows that only with this grant.
-- **Programs:** the daemon starts the workloads of its configuration and, on macOS, two system tools. The clients start the command that you give them.
-- **Cryptography:** bearer tokens are compared as BLAKE3 digests in constant time, and the journal has BLAKE3 checksums. Both come from
-  Blood's standard library, which has had no independent audit.
+A static scan with `blood-scanner` reports these. They are here on purpose:
+
+- **Unsafe code:** `src/main.blood` grants `std.Unsafe` in two places, one for Windows and one for Linux and macOS. The grant is for two groups of
+  calls by address: NVML for GPU memory on Linux, and the macOS functions that read processes, their memory and the free space for swap.
+  Blood 0.0.27 has no safe API for such calls. On Windows neither group is called, but the shared code still needs the grant.
+- **Native code:** `ffi` in `package.blood` lists the operating system functions that the program may call. Blood's permissions do not limit what they do.
+- **Starting programs:** the daemon starts the workloads of its configuration through its own launch helper and, on macOS, `sysctl` and `vm_stat`.
+  The clients start the command that you give them, on Linux through `systemd-run` where that works. The MCP server starts a helper of its own.
+- **Cryptography:** bearer tokens are compared as BLAKE3 digests in constant time, and the journal has BLAKE3 checksums. Both use Blood's
+  standard library, which has had no independent audit. There is no TLS.
 
 Details and known limits are in [docs/security.md](docs/security.md).
 
