@@ -13,4 +13,4 @@ Overall: show whether a native Blood implementation of ballastd's core is correc
 | Behaviour parity | blood test, tests/behaviour.py, tests/conformance.py, tests/windows_behaviour.py | pass on Linux, macOS, Windows |
 | Latency and memory vs Python ballastd | bench/bench.py | report measured numbers with limits (REPORT.md) |
 | Robustness before real use | fuzz HTTP and journal parsers; multi-day run beside the live daemon (REPORT.md) | not yet done |
-| Hygiene | bash scripts/hygiene.sh --history, privacy-scan history | clean |
+| Hygiene | bash scripts/hygiene.sh --history | clean |
