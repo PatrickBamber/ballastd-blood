@@ -59,6 +59,39 @@ test "the guard of a Mac refuses at the warning and the critical level only" {
     }
 }
 
+test "the guard of Linux refuses when the pressure cannot be read, and shows why" {
+    provide { std.sys.Fs.Empty } {
+        let e = engine_of()?
+        e.pressure = .Some(ballast.host.Pressure { some_avg10: 1.0, full_avg10: 1.0 })
+        let blocked: (u64, str) = try { admit_under(e.squeezed("/proc/pressure/memory"))?; (0, "") } catch { Problem { status, code, .. } => (status.to_u64(), code.clone()) }
+        assert blocked == (503, "memory_thrashing")
+        assert e.pressure is .None && e.pressure_error is .Some(_)
+    }
+}
+
+test "a request waits in the queue while the guard refuses, but only as long as its patience" {
+    provide { std.Unsafe, std.sys.Clock.Fixed, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        provide { ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin, CannedMac(1) } {
+            let e = engine_of()?
+            e.cfg.driver = "fake"
+            e.cfg.psi_path = .Some("/pressure")
+            let patient = Want { ticket: 1, conn: 1, is_lease: false, owner: "a", need: [1048576u64].to_vec(), since: 0, patience: SECOND }
+            assert attempt(mut e, mut patient)? is .None
+            assert attempt(mut e, mut patient)? is .None
+            assert patient.queued && patient.deadline == SECOND && e.core.queue.len() == 1
+            patient.deadline = 5 * SECOND
+            assert attempt(mut e, mut patient)? is .None
+            assert patient.deadline == 5 * SECOND
+            let hasty = Want { ticket: 2, conn: 2, is_lease: false, owner: "b", need: [1048576u64].to_vec(), since: 0 }
+            let refused = try { let _ = attempt(mut e, mut hasty)?; "" } catch { Problem { code, .. } => code.clone() }
+            assert refused == "memory_thrashing" && !hasty.queued && e.core.queue.len() == 1
+            let late = Want { ticket: 3, conn: 3, is_lease: false, owner: "c", need: [1048576u64].to_vec(), since: 0, patience: SECOND }
+            let full = try { let _ = attempt(mut e, mut late)?; "" } catch { Problem { code, .. } => code.clone() }
+            assert full == "queue_full"
+        }
+    }
+}
+
 test "an admission on a Mac under pressure fails with memory_thrashing" {
     provide { std.Unsafe, std.sys.Clock.Fixed, std.sys.Fs.Empty, std.sys.Stdio.Null } {
         let levels: [u64; 2] = [2, 4]

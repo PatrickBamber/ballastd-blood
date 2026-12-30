@@ -2225,6 +2225,168 @@ def a_closed_session_stays_closed_however_many_close_after_it(port):
         assert reserve(d, "64MiB", "late")[0] == 201
 
 
+def reads(some, full=0.0):
+    """What the kernel writes to /proc/pressure/memory, with these figures."""
+    return f"some avg10={some} avg60=0.00 avg300=0.00 total=1\nfull avg10={full} avg60=0.00 avg300=0.00 total=1\n"
+
+
+@contextlib.contextmanager
+def simulated(port, text, fake=True):
+    """A daemon whose guard reads its pressure from a file that the test writes."""
+    with tempfile.TemporaryDirectory(prefix="bbpsi-") as files:
+        path = Path(files) / "pressure"
+        if text is not None:
+            path.write_text(text)
+        extra = {"fake": True} if fake else {}
+        with roomy(port, daemon=f'psi_path = "{path}"', **extra) as d:
+            yield d, path
+
+
+def set_pressure(path, text):
+    new = path.with_name("next")
+    new.write_text(text)
+    new.replace(path)
+
+
+def refuses_what_it_cannot_read(port, fake):
+    for text in (None, "", "some avg10=0.00\n", reads("nan"), reads(0.0, "x")):
+        with simulated(port, text, fake) as (d, path):
+            for status, body in (acquire(d, "small"), reserve(d, "64MiB")):
+                assert status == 503 and body["error"]["code"] == "memory_thrashing" and "cannot be read" in body["error"]["message"], (text, body)
+            assert d.call("POST", "/plan", {"workload": "small"}, fresh=True)[1]["feasible"] is False
+            psi = d.call("GET", "/status", fresh=True)[1]["psi"]
+            assert psi["thrashing"] is True and psi["some_avg10"] is None and "cannot be read" in psi["reason"] and psi["errors"] == [psi["reason"]], psi
+            set_pressure(path, reads(0.0))
+            assert reserve(d, "64MiB")[0] == 201
+
+
+@own
+def a_simulated_pressure_that_cannot_be_read_refuses(port):
+    refuses_what_it_cannot_read(port, True)
+
+
+@own
+@linux("macOS has no PSI")
+def a_pressure_that_cannot_be_read_refuses(port):
+    refuses_what_it_cannot_read(port, False)
+
+
+@own
+@linux("macOS has no PSI")
+def an_unreadable_pressure_is_ignored_without_the_guard(port):
+    with roomy(port, daemon='psi_path = "/nonexistent/pressure"\npsi_guard = false') as d:
+        assert reserve(d, "64MiB")[0] == 201 and d.call("GET", "/status")[1]["psi"]["thrashing"] is False
+
+
+def waits_for_the_pressure(port, fake):
+    with simulated(port, reads(60.0), fake) as (d, path), ThreadPoolExecutor(1) as other:
+        began = time.monotonic()
+        later = other.submit(reserve, d, "64MiB", "b", wait_s=20)
+        queued(d, "b")
+        assert not later.done(), later.result()
+        for status, body in (acquire(d, "small"), reserve(d, "64MiB")):
+            assert status == 503 and body["error"]["code"] == "memory_thrashing", body
+        set_pressure(path, reads(1.0))
+        assert later.result()[0] == 201, later.result()
+        assert time.monotonic() - began < 10
+
+
+@own
+def a_request_waits_until_the_simulated_pressure_ends(port):
+    waits_for_the_pressure(port, True)
+
+
+@own
+@linux("macOS has no PSI")
+def a_request_waits_until_the_pressure_ends(port):
+    waits_for_the_pressure(port, False)
+
+
+@own
+def a_wait_for_the_pressure_ends_at_its_deadline(port):
+    with simulated(port, reads(0.0, 30.0)) as (d, _):
+        began = time.monotonic()
+        status, body = reserve(d, "64MiB", "b", wait_s=1)
+        took = time.monotonic() - began
+        assert (status, body["error"]["code"]) == (503, "memory_thrashing"), body
+        assert 0.9 < took < 2.5, took
+
+
+@own
+@macos("the limits are of the guard of macOS")
+def a_request_on_a_blocked_mac_waits_for_its_time(port):
+    with roomy(port, '[advanced]\nmacos_vm_free_bytes = "1PiB"\n') as d:
+        began = time.monotonic()
+        status, body = reserve(d, "64MiB", "b", wait_s=1)
+        took = time.monotonic() - began
+        assert (status, body["error"]["code"]) == (503, "memory_thrashing"), body
+        assert 0.9 < took < 4, took
+
+
+@own
+def a_new_request_is_admitted_as_soon_as_the_pressure_ends(port):
+    with simulated(port, reads(60.0)) as (d, path), ThreadPoolExecutor(1) as other:
+        for turn in range(6):
+            set_pressure(path, reads(60.0))
+            later = other.submit(reserve, d, "64MiB", f"b{turn}", wait_s=20)
+            queued(d, f"b{turn}")
+            time.sleep(0.04 * turn)
+            set_pressure(path, reads(1.0))
+            status, body = reserve(d, "64MiB")
+            assert status == 201, (turn, body)
+            assert later.result()[0] == 201, later.result()
+
+
+@own
+@linux("macOS has no PSI")
+def a_short_pressure_does_not_cut_a_longer_wait_short(port):
+    """Memory is being freed for the request, so it may wait longer than its `wait_s`. The daemon is stopped from the
+    pressure until `wait_s` is over, so that the look under pressure is the last one before that time."""
+    deaf = workload("deaf", "1400MiB", argv=json.dumps(["/bin/sh", "-c", 'trap "" TERM; while :; do sleep 1; done'])).replace("stop_grace_s = 2.0", "stop_grace_s = 6.0")
+    with tempfile.TemporaryDirectory(prefix="bbpsi-") as files:
+        path = Path(files) / "pressure"
+        path.write_text(reads(0.0))
+        with roomy(port, deaf, capacity=3 << 30, floor=256 << 20, daemon=f'psi_path = "{path}"') as d, ThreadPoolExecutor(2) as other:
+            lease = acquire(d, "deaf")[1]["lease"]["lease_id"]
+            ending = other.submit(d.call, "DELETE", f"/leases/{lease}", {"owner": "a"}, fresh=True)
+            for _ in range(100):
+                if [x["state"] for x in d.call("GET", "/leases", fresh=True)[1]] == ["stopping"]:
+                    break
+                time.sleep(0.02)
+            else:
+                raise AssertionError("the workload is not stopping")
+            began = time.monotonic()
+            waiting = other.submit(reserve, d, "2000MiB", "b", wait_s=2)
+            queued(d, "b")
+            set_pressure(path, reads(60.0))
+            time.sleep(0.7)
+            assert d.call("GET", "/status", fresh=True)[1]["psi"]["thrashing"] is True
+            os.kill(d.pid, signal.SIGSTOP)
+            try:
+                assert time.monotonic() - began < 2, "the machine was too slow to stop the daemon in time"
+                set_pressure(path, reads(0.0))
+                time.sleep(max(0.0, began + 2.3 - time.monotonic()))
+            finally:
+                os.kill(d.pid, signal.SIGCONT)
+            status, seen = waiting.result()
+            assert status == 201 and seen["evicted"] == [], (status, seen)
+            assert time.monotonic() - began > 3, "the memory came free before the wait was over, so this shows nothing"
+            assert ending.result()[0] == 200, ending.result()
+
+
+@own
+def requests_that_wait_for_the_pressure_keep_their_order(port):
+    with simulated(port, reads(60.0)) as (d, path), ThreadPoolExecutor(2) as other:
+        first = other.submit(reserve, d, "60GiB", "b", wait_s=20)
+        queued(d, "b")
+        second = other.submit(reserve, d, "60GiB", "c", wait_s=2)
+        queued(d, "c")
+        set_pressure(path, reads(0.0))
+        assert first.result()[0] == 201, first.result()
+        status, body = second.result()
+        assert (status, body["error"]["code"]) == (409, "insufficient_memory"), body
+
+
 def attempt(item):
     number, test = item
     try:

@@ -83,7 +83,10 @@ def over_mcp(d):
     agent = Agent(d)
     hello = agent.send("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "1"}})
     agent.send("notifications/initialized", answered=False)
-    tools = {t["name"] for t in agent.send("tools/list")["tools"]}
+    listed = agent.send("tools/list")["tools"]
+    tools = {t["name"] for t in listed}
+    marked = {t["name"] for t in listed if t["annotations"]["destructiveHint"]}
+    check("MCP: only release_lease and drain are destructive", marked == {"release_lease", "drain"}, marked)
     check("MCP: initialize and list tools", hello["serverInfo"]["name"] == "ballastd" and {"plan_workload", "acquire_lease", "release_lease"} <= tools, (hello, tools))
     failed, plan = agent.tool("plan_workload", workload="steady")
     check("MCP: plan a workload", not failed and plan["feasible"], plan)

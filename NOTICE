@@ -5,4 +5,7 @@ This product is an independent implementation, in the Blood language, of the
 behaviour of ballastd (Copyright 2026 Patrick Bamber, Apache-2.0).
 
 It is built with the Blood toolchain and its `toml` and `verify` packages
-(MIT License). See https://github.com/anomalyco/blood for their licence text.
+(MIT License, Copyright (c) 2026 Anomaly). Their licence text is in
+licenses/blood-MIT.txt and is part of every packaged archive.
+The number formatting of the Blood standard library follows Żmij
+(MIT License, Copyright (c) 2025 Victor Zverovich), under the same licence text.

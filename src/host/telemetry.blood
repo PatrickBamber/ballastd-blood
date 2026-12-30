@@ -119,21 +119,31 @@ pub fn read_memory() -> Memory needs { std.sys.Fs, std.sys.Process } fails { Pro
 
 priv fn avg10(text: str, kind: str) -> f64 fails { ProbeError } {
     for line in text.lines() {
-        if line.starts_with(kind) {
+        if line.starts_with("$kind ") {
             for part in line.split(" ") {
                 if part.starts_with("avg10=") {
                     let tail = part[6..]
-                    return std.num.parse_f64(tail) ?? fail ProbeError { detail: "bad PSI figure" }
+                    let figure = std.num.parse_f64(tail) ?? fail ProbeError { detail: "bad PSI figure" }
+                    if !(figure >= 0.0 && figure <= 100.0) { fail ProbeError { detail: "bad PSI figure" } }
+                    return figure
                 }
             }
         }
     }
-    fail ProbeError { detail: "/proc/pressure/memory has no $kind line" }
+    fail ProbeError { detail: "the PSI text has no avg10 for $kind" }
 }
 
-pub fn read_pressure() -> Pressure needs { std.sys.Fs } fails { ProbeError } {
-    let text = slurp("/proc/pressure/memory")?
+priv fn parse_pressure(text: str) -> Pressure fails { ProbeError } {
     Pressure { some_avg10: avg10(text, "some")?, full_avg10: avg10(text, "full")? }
+}
+
+pub fn read_pressure(path: str) -> Pressure needs { std.sys.Fs } fails { ProbeError } {
+    let text = slurp(path)?
+    try {
+        parse_pressure(text)?
+    } catch {
+        ProbeError { detail } => fail ProbeError { detail: "$path: $detail" },
+    }
 }
 
 pub fn read_boot_id() -> str needs { std.sys.Fs, std.sys.Process } fails { ProbeError } {
@@ -274,6 +284,21 @@ pub fn scope_pids(scope: str) -> Vec<u32> needs { std.sys.Fs, DynLib, Darwin } f
         if line.len() > 0 { out.push(count(line)?.to_u32()) }
     }
     out
+}
+
+priv fn refuses_pressure(text: str) -> bool {
+    try { let _ = parse_pressure(text)?; false } catch { ProbeError { .. } => true }
+}
+
+test "the PSI text is read, and nothing that is missing or malformed passes as a figure" {
+    let good = "some avg10=1.50 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.25 avg60=0.00 avg300=0.00 total=1\n"
+    let read = parse_pressure(good)?
+    assert read.some_avg10 == 1.5 && read.full_avg10 == 0.25
+    assert refuses_pressure("") && refuses_pressure("some avg10=1.50 total=1\n") && refuses_pressure("full avg10=1.50 total=1\n")
+    for figure in ["", "x", "nan", "inf", "-1", "101"] {
+        assert refuses_pressure(good.replace("avg10=1.50", "avg10=$figure")) && refuses_pressure(good.replace("avg10=0.25", "avg10=$figure"))
+    }
+    assert refuses_pressure(good.replace("some avg10=1.50 ", "some "))
 }
 
 test "only a canonical cgroup path is a target" {
