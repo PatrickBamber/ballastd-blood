@@ -15,7 +15,7 @@
   <a href="https://github.com/PatrickBamber/ballastd-blood/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/PatrickBamber/ballastd-blood/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://github.com/PatrickBamber/ballastd-blood/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/PatrickBamber/ballastd-blood?style=flat"></a>
   <a href="LICENSE"><img alt="Licence: Apache-2.0" src="https://img.shields.io/badge/licence-Apache--2.0-blue?style=flat"></a>
-  <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.25" src="https://img.shields.io/badge/blood-0.0.25-b7413e?style=flat"></a>
+  <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.27" src="https://img.shields.io/badge/blood-0.0.27-b7413e?style=flat"></a>
 </p>
 
 Parallel AI coding agents (Claude Code, Codex and similar) and local models compete for memory on a machine where
@@ -25,7 +25,7 @@ only when it fits above a safety floor.
 It runs on Linux, on macOS with Apple Silicon and natively on Windows. The binary reports version 0.3.1 on every platform.
 What changed in each version is in [CHANGELOG.md](CHANGELOG.md).
 
-This is an experiment. Blood is pre-alpha software (0.0.25 here). Use the Python ballastd for real work.
+This is an experiment. Blood is pre-alpha software (0.0.27 here). Use the Python ballastd for real work.
 
 ## Quick start
 
@@ -166,7 +166,7 @@ Differences from the Python ballastd are in [docs/differences.md](docs/differenc
 
 ## Build and check on Linux
 
-Everything runs in a container without a network. `sandbox/run.sh` needs a writable copy of a Blood 0.0.25
+Everything runs in a container without a network. `sandbox/run.sh` needs a writable copy of a Blood 0.0.27
 toolchain home (the directory that holds `.blood`), by default `~/.cache/ballastd-blood-toolchain`;
 `BLOOD_SANDBOX_HOME` names another one. The two packages in `package.lock` must be in that copy already.
 
@@ -194,8 +194,8 @@ python3 bench/syncs.py blood /absolute/path/for/results /absolute/path/for/work
 
 ## Build and check on macOS
 
-This needs Apple Silicon, the Xcode command line tools (Clang 16 or newer) and the official `blood-0.0.25-macos-arm64.tar.gz`,
-SHA-256 `d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566`. There is no container; the steps run directly.
+This needs Apple Silicon, the Xcode command line tools (Clang 16 or newer) and the official `blood-0.0.27-macos-arm64.tar.gz`,
+SHA-256 `cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a`. There is no container; the steps run directly.
 
 ```sh
 blood pkg fetch
@@ -216,7 +216,7 @@ python3 bench/macos.py /absolute/path/for/results
 ## Build and check on Windows
 
 This needs x86-64 Windows, Clang 16 or newer with `lld-link`, the MSVC libraries, a Windows SDK and the official
-`blood-0.0.25-windows-x86_64.zip`, SHA-256 `5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914`.
+`blood-0.0.27-windows-x86_64.zip`, SHA-256 `38552892462cdf22eb3e1cf50a91ad9946105e298c2b87b2864ae0acc6eb0051`.
 `LIB` must name the library directories, as it does in the x64 Native Tools prompt. There is no container; the steps run directly.
 
 ```powershell
@@ -255,6 +255,17 @@ build/ballastd-blood serve --config /absolute/path/ballastd.toml --port 18091
 What macOS cannot do as Linux does is in [docs/differences.md](docs/differences.md#macos).
 
 `serve --fake` pretends that all memory is free and starts no processes.
+
+## Security notes
+
+- **Native code:** `ffi` in `package.blood` lists the operating system functions that the daemon calls. Blood's permissions do not limit them.
+- **Unsafe:** `src/main.blood` grants `std.Unsafe` once for Windows and once for the other systems. NVML and the macOS process functions
+  are called by the address that `dlsym` returns, and Blood allows that only with this grant.
+- **Programs:** the daemon starts the workloads of its configuration and, on macOS, two system tools. The clients start the command that you give them.
+- **Cryptography:** bearer tokens are compared as BLAKE3 digests in constant time, and the journal has BLAKE3 checksums. Both come from
+  Blood's standard library, which has had no independent audit.
+
+Details and known limits are in [docs/security.md](docs/security.md).
 
 ## Licence
 

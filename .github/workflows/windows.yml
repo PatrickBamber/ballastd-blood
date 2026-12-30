@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD_VERSION: "0.0.25"
-  BLOOD_SHA256: "5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914"
+  BLOOD_VERSION: "0.0.27"
+  BLOOD_SHA256: "38552892462cdf22eb3e1cf50a91ad9946105e298c2b87b2864ae0acc6eb0051"
 
 jobs:
   windows:
