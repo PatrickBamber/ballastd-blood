@@ -5,8 +5,8 @@ description: "Durable principles for decisions about ballastd-blood. Use before 
 
 # ballastd-blood design principles
 
-1. Same contract as ballastd: leases and reservations, admit only above the safety floor, verified release.
-2. Blood's own checks first: model checking in spec/ against ballast.core before behaviour tests (docs/verification.md).
-3. Match ballastd behaviour where docs/differences.md does not list a deliberate difference.
+1. Same core contract as ballastd v0.6.3: leases and reservations, admit only above the safety floor, verified release.
+2. Check the rules before behaviour: spec/run.sh model-checks ballast.core and the PID attribution in src/daemon/claims.blood (docs/verification.md). Run it before the behaviour tests.
+3. Match ballastd v0.6.3 in the core routes unless docs/differences.md lists the difference.
 4. Experiment status: Blood is pre-alpha; the Python ballastd stays the one for real work (README).
-5. Keep the Blood toolchain current with its migration tool.
+5. Keep the Blood toolchain current with its migration tool: blood rewrite --to VERSION previews, --apply writes and updates the pin in package.blood. Then set the same version in both CI workflows and the docs.
