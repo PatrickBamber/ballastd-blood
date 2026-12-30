@@ -30,31 +30,40 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.
     if std.os.target() is .Windows {
         return provide { ballast.host.Win32 } {
             if args.len() > 0 && args[0] == "enter" { return ballast.host.send_break(args) }
-            // Unavoidable: dispatch is shared, so it names the NVML and macOS memory reads here too, and Blood 0.0.27 has no safe API for calls by address.
-            provide { std.Unsafe } {
-                provide { ballast.host.WindowsFs, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin, ballast.daemon.Reap } { dispatch(args) }
+            provide { ballast.host.WindowsFs } {
+                if !is_serve(args) { return client(args) }
+                provide { ballast.host.DynLib, ballast.host.Kinship, ballast.daemon.Reap } {
+                    // Unavoidable: serve is shared code that names the by-address calls to NVML and macOS, and Blood 0.0.27 has no safe API for those.
+                    provide { std.Unsafe } { provide { ballast.host.NvmlCall, ballast.host.Darwin } { serve(args) } }
+                }
             }
         }
     }
     if args.len() > 0 && args[0] == "enter" {
         return provide { std.sys.ProcSys, ballast.daemon.EnterSys } { ballast.daemon.enter(args) }
     }
-    // Unavoidable: NVML GPU memory and macOS memory are read by calls by address, and Blood 0.0.27 has no safe API for those.
-    provide { std.Unsafe } {
-        provide { ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin, ballast.daemon.Reap } { dispatch(args) }
+    if !is_serve(args) { return client(args) }
+    provide { ballast.host.DynLib, ballast.host.Kinship, ballast.daemon.Reap } {
+        // Unavoidable: NVML GPU memory and macOS memory are read by calls by address, and Blood 0.0.27 has no safe API for those.
+        provide { std.Unsafe } { provide { ballast.host.NvmlCall, ballast.host.Darwin } { serve(args) } }
     }
 }
 
-priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin, ballast.daemon.Reap } {
-    let verb = if args.len() > 0 { args[0].clone() } else { "" }
-    if verb == "serve" {
-        let .Some(options) = serve_options(args) else {
-            std.sys.Stdio.eprintln("usage: ballastd-blood serve --config PATH [--port N] [--fake] [--advanced KEY=VALUE]...")
-            return 2
-        }
-        let self_path = std.sys.Process.self_path() ?? "/proc/self/exe"
-        return ballast.daemon.serve(options, self_path)
+priv fn is_serve(args: Vec<str>) -> bool {
+    args.len() > 0 && args[0] == "serve"
+}
+
+priv fn serve(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin, ballast.daemon.Reap } {
+    let .Some(options) = serve_options(args) else {
+        std.sys.Stdio.eprintln("usage: ballastd-blood serve --config PATH [--port N] [--fake] [--advanced KEY=VALUE]...")
+        return 2
     }
+    let self_path = std.sys.Process.self_path() ?? "/proc/self/exe"
+    ballast.daemon.serve(options, self_path)
+}
+
+priv fn client(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } {
+    let verb = if args.len() > 0 { args[0].clone() } else { "" }
     if verb == "--version" {
         ballast.client.print_line("ballastd-blood ${ballast.daemon.VERSION}")
         return 0

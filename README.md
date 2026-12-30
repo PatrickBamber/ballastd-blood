@@ -260,12 +260,13 @@ What macOS cannot do as Linux does is in [docs/differences.md](docs/differences.
 
 A static scan with `blood-scanner` reports these. They are here on purpose:
 
-- **Unsafe code:** `src/main.blood` grants `std.Unsafe` in two places, one for Windows and one for Linux and macOS. The grant is for two groups of
-  calls by address: NVML for GPU memory on Linux, and the macOS functions that read processes, their memory and the free space for swap.
-  Blood 0.0.27 has no safe API for such calls. On Windows neither group is called, but the shared code still needs the grant.
+- **Unsafe code:** `src/main.blood` grants `std.Unsafe` in two places, one for Windows and one for Linux and macOS, and only for `serve`. The grant is
+  for two groups of calls by address: NVML for GPU memory on Linux, and the macOS functions that read processes, their memory and the free space for
+  swap. Blood 0.0.27 has no safe API for such calls. On Windows neither group is called, but `serve` is shared code and still needs the grant.
 - **Native code:** `ffi` in `package.blood` lists the operating system functions that the program may call. Blood's permissions do not limit what they do.
-- **Starting programs:** the daemon starts the workloads of its configuration through its own launch helper and, on macOS, `sysctl` and `vm_stat`.
-  The clients start the command that you give them, on Linux through `systemd-run` where that works. The MCP server starts a helper of its own.
+- **Starting programs:** the daemon starts the workloads of its configuration: on Linux and macOS through its own launch helper, on Windows directly in a
+  Job Object, with a helper to interrupt them. On macOS it also runs `sysctl` and `vm_stat`. The clients start the command that you give them, on Linux
+  through `systemd-run` where that works. The MCP server starts a helper of its own.
 - **Cryptography:** bearer tokens are compared as BLAKE3 digests in constant time, and the journal has BLAKE3 checksums. Both use Blood's
   standard library, which has had no independent audit. There is no TLS.
 
