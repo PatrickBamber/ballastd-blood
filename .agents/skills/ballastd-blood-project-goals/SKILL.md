@@ -9,7 +9,7 @@ Overall: find out whether a native Blood implementation of ballastd's core is co
 
 | Measure | What it checks | Bar |
 |---|---|---|
-| Model checks (Linux, macOS) | `spec/run.sh` checks every rule; `spec/mutants.py` breaks the source and expects the named rule to fail | every rule PROVED; only the three queue cases named "without fair ..." or "without a fair clock" print VIOLATED, as expected; every mutant caught by its own rule |
+| Model checks (Linux, macOS) | `spec/run.sh` checks every rule; `spec/mutants.py` breaks the source and expects the named rule to fail | every rule PROVED (CI expects 61 such lines); only the three queue cases named "without fair ..." or "without a fair clock" print VIOLATED, as expected; every mutant caught by its own rule (CI expects 59 of 59) |
 | Behaviour of the Blood daemon | `blood test`: unit tests, every OS. `tests/conformance.py` (Linux, macOS): replays the model's walks over HTTP and compares status code, number of leases and reservations, and headroom with the model. `tests/behaviour.py` (Linux, macOS) and `tests/windows_behaviour.py` (Windows): run the built binary and compare it with results written in the tests | pass on each OS. With `blood` as argument no Python daemon runs, so a pass does not show parity with ballastd v0.6.3 |
 | Latency and memory vs Python ballastd | `bench/run.sh` (Linux): cold start, request latency, memory idle and under load. `bench/macos.py` (macOS): cold start, lease acquire, idle memory. None on Windows | report measured numbers with limits (REPORT.md for Linux, docs/verification.md for macOS) |
 | Robustness before real use | fuzz HTTP and journal parsers; multi-day run beside the live daemon (REPORT.md) | not yet done |
@@ -43,7 +43,12 @@ blood build ballast.spec.main -o build/spec
 python3 tests/conformance.py blood 2 18101
 ```
 
-Then the behaviour suite. On Linux it needs cgroup v2, `/proc/pressure/memory`, `/usr/bin/python3`, a systemd user manager, and a user journal that `journalctl --user` can read. Use systemd 254 to 257: the tests set `DelegateSubgroup`, which came with 254, and from 258 a restart test can fail (docs/differences.md, "Restart by systemd 258 and later"). CI runs the suite on Ubuntu 24.04:
+Then the behaviour suite. On Linux, the setup that is known to work is the job `linux-daemon` in .github/workflows/ci.yml, on Ubuntu 24.04 with a systemd user manager. On another machine, check at least these:
+
+- systemd 254 to 257. The tests set `DelegateSubgroup`, which came with 254, and from 258 a restart test can fail (docs/differences.md, "Restart by systemd 258 and later").
+- cgroup v2, with the memory controller delegated to the user manager.
+- Readable `/proc/pressure/memory`, and a user journal that `journalctl --user` can read.
+- `/usr/bin/python3`, several GiB of free memory, and a writable `/dev/shm` with at least 256 MB free.
 
 ```sh
 systemd-run --user --quiet --wait --pipe --collect --same-dir -E "PATH=$PATH" python3 tests/behaviour.py blood
@@ -67,7 +72,12 @@ python tests/windows_behaviour.py
 
 Latency and memory need `build/ballastd-blood` from above and the `ballast` command of Python ballastd v0.6.3 on `PATH`. Give a new results directory outside the repository for each run.
 
-Linux. This needs a systemd user manager that delegates the cgroup v2 memory controller, readable `/proc/pressure/memory` and `/proc/pressure/io`, `ss`, and a readable `/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor`. Many virtual machines lack the last one, and the benchmark then stops with an error. The second command prints the summary:
+Linux. The second command prints the summary. Check at least these first:
+
+- A systemd user manager, and cgroup v2 with the memory controller delegated to it.
+- Readable `/proc/pressure/memory` and `/proc/pressure/io`, and the command `ss`.
+- A readable `/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor`. Many virtual machines lack it, and the benchmark then stops with an error.
+- At least 4 GiB of free memory, and the ports 18091 and 18092 free.
 
 ```sh
 BALLASTD_PYTHON="$(command -v ballast)" sh bench/run.sh "$HOME/ballastd-blood-results/linux-1"
