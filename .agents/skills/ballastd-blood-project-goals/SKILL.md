@@ -36,6 +36,7 @@ Behaviour, Linux and macOS:
 
 ```sh
 blood pkg fetch
+blood check
 blood test
 blood build ballast.main -o build/ballastd-blood
 blood build ballast.spec.main -o build/spec
@@ -58,6 +59,7 @@ Behaviour, Windows (PowerShell):
 
 ```powershell
 blood pkg fetch
+blood check
 blood test
 blood build ballast.main -o build/ballastd-blood.exe
 python tests/windows_behaviour.py
@@ -72,7 +74,7 @@ BALLASTD_PYTHON="$(command -v ballast)" sh bench/run.sh "$HOME/ballastd-blood-re
 python3 bench/summary.py "$HOME/ballastd-blood-results/linux-1"
 ```
 
-macOS. It prints the summary itself:
+macOS, with Python 3.9 or newer. It prints the summary itself:
 
 ```sh
 BALLASTD_PYTHON="$(command -v ballast)" python3 bench/macos.py "$HOME/ballastd-blood-results/macos-1"
