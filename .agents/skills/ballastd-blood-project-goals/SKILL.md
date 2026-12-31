@@ -22,7 +22,7 @@ Run them in the root of the repository. Set up the toolchain first:
 - All: the Blood version that package.blood pins, and Clang 16 or newer.
 - Linux: README.md, "Build and check on Linux". The commands below run directly, without the container.
 - macOS: Apple Silicon and the Xcode command line tools (README.md, "Build and check on macOS").
-- Windows: x86-64, `lld-link`, the MSVC libraries, a Windows SDK, and `LIB` set to the library directories, as in the x64 Native Tools prompt (docs/windows.md, "Build and test").
+- Windows: x86-64, at least Windows 10 22H2, Windows 11 22H2 or Windows Server 2025, `lld-link`, the MSVC libraries, a Windows SDK, and `LIB` set to the library directories, as in the x64 Native Tools prompt (docs/windows.md, "Build and test").
 
 Model checks, Linux and macOS:
 
@@ -42,7 +42,7 @@ blood build ballast.spec.main -o build/spec
 python3 tests/conformance.py blood 2 18101
 ```
 
-Then the behaviour suite. On Linux it needs cgroup v2, `/proc/pressure/memory`, `/usr/bin/python3` and a systemd user manager older than systemd 258 (docs/differences.md, "Restart by systemd 258 and later"):
+Then the behaviour suite. On Linux it needs cgroup v2, `/proc/pressure/memory`, `/usr/bin/python3`, a systemd user manager, and a user journal that `journalctl --user` can read. Use systemd 254 to 257: the tests set `DelegateSubgroup`, which came with 254, and from 258 a restart test can fail (docs/differences.md, "Restart by systemd 258 and later"). CI runs the suite on Ubuntu 24.04:
 
 ```sh
 systemd-run --user --quiet --wait --pipe --collect --same-dir -E "PATH=$PATH" python3 tests/behaviour.py blood
@@ -78,7 +78,7 @@ macOS. It prints the summary itself:
 BALLASTD_PYTHON="$(command -v ballast)" python3 bench/macos.py "$HOME/ballastd-blood-results/macos-1"
 ```
 
-Hygiene. This needs Bash 4 or newer, so not the `/bin/bash` of macOS; on Windows use Git Bash. `--history` also needs a full clone, not a shallow one, with the refs of `origin` fetched:
+Hygiene. Use Bash 4 or newer: `--history` calls `mapfile`, which the `/bin/bash` of macOS does not have. On Windows use Git Bash. `--history` also needs a full clone, not a shallow one, with the refs of `origin` fetched:
 
 ```sh
 bash scripts/hygiene.sh
