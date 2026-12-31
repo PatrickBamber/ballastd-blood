@@ -15,7 +15,7 @@ Versions 0.2.0 and 0.3.0 were never tagged; builds of main reported 0.2.0.
 
 ## Development setup
 
-The build needs Linux, macOS on Apple Silicon or Windows, Clang 16 or newer, and Blood 0.0.28. The README describes the build and the tests
+The build needs Linux, macOS on Apple Silicon or Windows, Clang 16 or newer, and Blood 0.0.29. The README describes the build and the tests
 on each, and the model checker on Linux and macOS. On Linux they run inside the no-network container (`sandbox/run.sh`) or directly.
 
 ```sh

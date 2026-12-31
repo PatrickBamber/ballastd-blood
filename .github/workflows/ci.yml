@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD_VERSION: "0.0.28"
-  BLOOD_SHA256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+  BLOOD_VERSION: "0.0.29"
+  BLOOD_SHA256: "9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083"
 
 jobs:
   hygiene:
@@ -226,7 +226,7 @@ jobs:
     name: Blood check, tests, build, proofs and real daemon on macOS arm64
     runs-on: macos-15
     env:
-      BLOOD_MACOS_SHA256: "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1"
+      BLOOD_MACOS_SHA256: "f9d08c66232ecf20ac9b57653e9556fd1f21e956e72cae2ba7cf829e303e7e86"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
