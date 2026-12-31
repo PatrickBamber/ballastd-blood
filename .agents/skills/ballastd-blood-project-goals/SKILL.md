@@ -19,7 +19,7 @@ Overall: find out whether a native Blood implementation of ballastd's core is co
 
 Run them in the root of the repository. Set up the toolchain first:
 
-- All: the Blood version that package.blood pins, and Clang 16 or newer.
+- All: the Blood version that package.blood pins, Clang 16 or newer, and Python 3.10 or newer on `PATH` as `python3` (as `python` on Windows).
 - Linux: README.md, "Build and check on Linux". The commands below run directly, without the container.
 - macOS: Apple Silicon and the Xcode command line tools (README.md, "Build and check on macOS").
 - Windows: x86-64, at least Windows 10 22H2, Windows 11 22H2 or Windows Server 2025, `lld-link`, the MSVC libraries, a Windows SDK, and `LIB` set to the library directories, as in the x64 Native Tools prompt (docs/windows.md, "Build and test").
@@ -55,7 +55,7 @@ On macOS:
 python3 tests/behaviour.py blood
 ```
 
-Behaviour, Windows (PowerShell):
+Behaviour, Windows (PowerShell). Do not use the `python` of a virtual environment: it starts the real interpreter as a child process, and tests that look at one process then fail.
 
 ```powershell
 blood pkg fetch
@@ -74,7 +74,7 @@ BALLASTD_PYTHON="$(command -v ballast)" sh bench/run.sh "$HOME/ballastd-blood-re
 python3 bench/summary.py "$HOME/ballastd-blood-results/linux-1"
 ```
 
-macOS, with Python 3.9 or newer. It prints the summary itself:
+macOS. It prints the summary itself:
 
 ```sh
 BALLASTD_PYTHON="$(command -v ballast)" python3 bench/macos.py "$HOME/ballastd-blood-results/macos-1"
