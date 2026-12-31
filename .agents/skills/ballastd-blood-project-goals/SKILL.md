@@ -17,7 +17,12 @@ Overall: find out whether a native Blood implementation of ballastd's core is co
 
 ## Commands
 
-Run them in the root of the repository, with the Blood version that package.blood pins.
+Run them in the root of the repository. Set up the toolchain first:
+
+- All: the Blood version that package.blood pins, and Clang 16 or newer.
+- Linux: README.md, "Build and check on Linux". The commands below run directly, without the container.
+- macOS: Apple Silicon and the Xcode command line tools (README.md, "Build and check on macOS").
+- Windows: x86-64, `lld-link`, the MSVC libraries, a Windows SDK, and `LIB` set to the library directories, as in the x64 Native Tools prompt (docs/windows.md, "Build and test").
 
 Model checks, Linux and macOS:
 
@@ -37,7 +42,7 @@ blood build ballast.spec.main -o build/spec
 python3 tests/conformance.py blood 2 18101
 ```
 
-Then the behaviour suite. On Linux it needs a systemd user manager:
+Then the behaviour suite. On Linux it needs cgroup v2, `/proc/pressure/memory`, `/usr/bin/python3` and a systemd user manager older than systemd 258 (docs/differences.md, "Restart by systemd 258 and later"):
 
 ```sh
 systemd-run --user --quiet --wait --pipe --collect --same-dir -E "PATH=$PATH" python3 tests/behaviour.py blood
@@ -60,7 +65,7 @@ python tests/windows_behaviour.py
 
 Latency and memory need `build/ballastd-blood` from above and the `ballast` command of Python ballastd v0.6.3 on `PATH`. Give a new results directory outside the repository for each run.
 
-Linux, with a systemd user manager. The second command prints the summary:
+Linux. This needs a systemd user manager that delegates the cgroup v2 memory controller, readable `/proc/pressure/memory` and `/proc/pressure/io`, `ss`, and a readable `/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor`. Many virtual machines lack the last one, and the benchmark then stops with an error. The second command prints the summary:
 
 ```sh
 BALLASTD_PYTHON="$(command -v ballast)" sh bench/run.sh "$HOME/ballastd-blood-results/linux-1"
@@ -73,7 +78,7 @@ macOS. It prints the summary itself:
 BALLASTD_PYTHON="$(command -v ballast)" python3 bench/macos.py "$HOME/ballastd-blood-results/macos-1"
 ```
 
-Hygiene:
+Hygiene. This needs Bash 4 or newer, so not the `/bin/bash` of macOS; on Windows use Git Bash. `--history` also needs a full clone, not a shallow one, with the refs of `origin` fetched:
 
 ```sh
 bash scripts/hygiene.sh
