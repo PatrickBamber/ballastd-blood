@@ -73,7 +73,7 @@ pub fn Journal.create(path: str, records: Vec<str>) -> Journal needs { std.sys.F
     }
 }
 
-pub fn Journal.append(mut j: Journal, record: str) needs { std.sys.Fs } fails { StoreError } {
+pub fn Journal.append(mut j: Journal, record: str) needs { std.sys.Fs, std.os.Libc } fails { StoreError } {
     if j.broken { fail StoreError { detail: "an earlier journal write failed; restart to recover" } }
     let line = framed(record)
     let fd = std.os.from_raw(j.fd)
@@ -93,7 +93,7 @@ pub fn Journal.append(mut j: Journal, record: str) needs { std.sys.Fs } fails { 
     }
 }
 
-pub fn Journal.compact(mut j: Journal, records: Vec<str>) needs { std.sys.Fs } {
+pub fn Journal.compact(mut j: Journal, records: Vec<str>) needs { std.sys.Fs, std.os.Libc } {
     let fresh: Option<Journal> = try { .Some(Journal.create(j.path, records)?) } catch { StoreError { .. } => .None }
     j.close()
     j.syncs += 1
@@ -112,7 +112,7 @@ pub fn Journal.compact(mut j: Journal, records: Vec<str>) needs { std.sys.Fs } {
     }
 }
 
-pub fn Journal.close(mut j: Journal) needs { std.sys.Fs } {
+pub fn Journal.close(mut j: Journal) needs { std.sys.Fs, std.os.Libc } {
     if j.fd >= 0 {
         std.sys.Fs.close_quiet(std.os.from_raw(j.fd))
         j.fd = -1

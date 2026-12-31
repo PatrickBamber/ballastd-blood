@@ -30,7 +30,7 @@ priv fn null_flags() -> i32 {
 }
 
 /// One byte opens the gate. The end of the file means that the daemon is gone.
-priv fn is_opened() -> bool needs { std.sys.Fs } {
+priv fn is_opened() -> bool needs { std.sys.Fs, std.os.Libc } {
     let gate = std.os.from_raw(0)
     let got = std.bytes.Bytes.with_capacity(1)
     let count = std.sys.Fs.read_some(gate, mut got) ?? 0
@@ -38,13 +38,13 @@ priv fn is_opened() -> bool needs { std.sys.Fs } {
     count == 1
 }
 
-priv fn say(fd: i32, text: str) needs { std.sys.Fs } {
+priv fn say(fd: i32, text: str) needs { std.sys.Fs, std.os.Libc } {
     let f = std.os.from_raw(fd)
     std.sys.Fs.write_all(f, text) ?? ()
     let _ = std.os.into_raw(move f)
 }
 
-pub fn enter(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys, EnterSys } {
+pub fn enter(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys, EnterSys, std.os.Libc } {
     let report = copy_above(1, 3)
     let null = EnterSys.open(c"/dev/null", null_flags())
     if report < 0 || null < 0 { return 127 }

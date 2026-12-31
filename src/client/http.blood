@@ -80,7 +80,7 @@ pub fn first_token(text: str) -> Option<str> fails { Trouble } {
     .Some(token)
 }
 
-pub fn start(e: Endpoint, method: str, path: str, body: Option<str>, timeout: f64) -> Exchange needs { std.sys.Net, std.sys.Clock } fails { Trouble } {
+pub fn start(e: Endpoint, method: str, path: str, body: Option<str>, timeout: f64) -> Exchange needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { Trouble } {
     let limit = ballast.text.nanos(timeout)
     let deadline = std.sys.Clock.now() + limit
     let wait = std.os.Timespec { sec: (limit / 1000000000).to_i64(), nsec: (limit % 1000000000).to_i64() }
@@ -104,7 +104,7 @@ pub fn start(e: Endpoint, method: str, path: str, body: Option<str>, timeout: f6
     Exchange { fd: fd ?? -1, host: e.host.clone(), outbox: out, inbox: std.bytes.Bytes.with_capacity(4096), deadline }
 }
 
-pub fn Exchange.close(mut x: Exchange) needs { std.sys.Net } {
+pub fn Exchange.close(mut x: Exchange) needs { std.sys.Net, std.os.Libc } {
     if x.fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(x.fd)) }
     x.fd = -1
 }
@@ -154,7 +154,7 @@ priv fn parse_answer(x: Exchange, ended: bool) -> Option<Answer> fails { Trouble
     .Some(Answer { status, value })
 }
 
-pub fn Exchange.advance(mut x: Exchange) -> Option<Answer> needs { std.sys.Net, std.sys.Clock } fails { Trouble } {
+pub fn Exchange.advance(mut x: Exchange) -> Option<Answer> needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { Trouble } {
     let ended = false
     let broken: Option<str> = .None
     let f = std.os.from_raw(x.fd)
@@ -182,7 +182,7 @@ pub fn Exchange.advance(mut x: Exchange) -> Option<Answer> needs { std.sys.Net, 
     .None
 }
 
-pub fn send(e: Endpoint, method: str, path: str, body: Option<str>, timeout: f64) -> Answer needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Trouble } {
+pub fn send(e: Endpoint, method: str, path: str, body: Option<str>, timeout: f64) -> Answer needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.os.Libc } fails { Trouble } {
     let x = start(e, method, path, body, timeout)?
     defer x.close()
     let poll = std.sys.Poll.open() ?? fail unreachable(e.host, "cannot wait for the answer")
@@ -213,11 +213,11 @@ pub fn refusal(a: Answer) -> Trouble {
     Trouble { exit, code, message, status: a.status, details: if details.is_null() || details.len() == 0 { .None } else { .Some(details) } }
 }
 
-pub fn call(e: Endpoint, method: str, path: str, body: Option<str>) -> std.json.Value needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Trouble } {
+pub fn call(e: Endpoint, method: str, path: str, body: Option<str>) -> std.json.Value needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.os.Libc } fails { Trouble } {
     call_within(e, method, path, body, e.timeout)?
 }
 
-pub fn call_within(e: Endpoint, method: str, path: str, body: Option<str>, timeout: f64) -> std.json.Value needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Trouble } {
+pub fn call_within(e: Endpoint, method: str, path: str, body: Option<str>, timeout: f64) -> std.json.Value needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.os.Libc } fails { Trouble } {
     let a = send(e, method, path, body, timeout)?
     if a.status < 200 || a.status > 299 { fail refusal(a) }
     a.value

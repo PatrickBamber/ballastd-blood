@@ -44,7 +44,7 @@ priv fn kernel_name() -> str needs { std.sys.Fs, std.sys.Process } {
     "${if ballast.host.is_windows() { "Windows" } else { "Linux" }} $release ($arch)"
 }
 
-priv fn build(cfg: Config, self_path: str) -> Engine needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin } fails { StoreError, ballast.host.ProbeError } {
+priv fn build(cfg: Config, self_path: str) -> Engine needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin, std.os.Libc } fails { StoreError, ballast.host.ProbeError } {
     let pools: Vec<ballast.core.Pool> = []
     for p in cfg.pools { pools.push(ballast.core.Pool { capacity: p.capacity, floor: p.floor, available: 0 }) }
     let path = "${cfg.state_dir}/journal"
@@ -63,7 +63,7 @@ priv fn build(cfg: Config, self_path: str) -> Engine needs { std.sys.Fs, std.sys
 
 /// The signals are watched before the first sweep: that sweep may load NVML, whose threads keep the signal mask they
 /// start with, and a thread that does not block SIGTERM lets it kill the daemon.
-pub fn serve(options: ServeOptions, self_path: str) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, Reap, ballast.host.Darwin } {
+pub fn serve(options: ServeOptions, self_path: str) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, Reap, ballast.host.Darwin, std.os.Libc } {
     try {
         let signals = std.sys.Signals.open(if ballast.host.is_windows() { [std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Quit] } else { [std.sys.Signal.Int, std.sys.Signal.Term] })?
         defer close_signals(move signals)
@@ -109,7 +109,7 @@ priv fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
     std.sys.Signals.close(move w) ?? ()
 }
 
-priv fn nonblocking(raw: i32) needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn nonblocking(raw: i32) needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
     let l = std.os.from_raw(raw)
     let failed: Option<std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(l, true)?

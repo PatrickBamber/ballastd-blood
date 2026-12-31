@@ -31,11 +31,11 @@ pub struct Server {
     stopping: bool = false
 }
 
-priv fn drop_fd(fd: i32) needs { std.sys.Net } {
+priv fn drop_fd(fd: i32) needs { std.sys.Net, std.os.Libc } {
     std.sys.Net.close_quiet(std.os.from_raw(fd))
 }
 
-priv fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
     loop {
         let l = std.os.from_raw(listener)
         let next: Option<i32> = try {
@@ -65,7 +65,7 @@ priv fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs
 
 /// Windows discards an answer that is still under way when a socket with unread input is closed. So the sending side is
 /// closed first, and what the client still sends is dropped, for `DRAIN_TIME` at most.
-priv fn half_close(mut c: Conn) needs { std.sys.Net } {
+priv fn half_close(mut c: Conn) needs { std.sys.Net, std.os.Libc } {
     if c.drains { return }
     c.drains = true
     c.inbox.clear()
@@ -74,7 +74,7 @@ priv fn half_close(mut c: Conn) needs { std.sys.Net } {
     let _ = std.os.into_raw(move f)
 }
 
-priv fn flush(mut c: Conn, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+priv fn flush(mut c: Conn, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let sent: u64 = 0
     let f = std.os.from_raw(c.fd)
     while sent < c.outbox.len() && !c.gone {
@@ -104,7 +104,7 @@ priv fn flush(mut c: Conn, mut poll: std.sys.Poller) needs { std.sys.Net, std.sy
 
 /// `begun` is when the input that is not served yet began to come. It stays while any of it is left, so no request seems
 /// younger than it is.
-priv fn receive(mut c: Conn) needs { std.sys.Net, std.sys.Clock } {
+priv fn receive(mut c: Conn) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     if c.inbox.len() == 0 { c.begun = std.sys.Clock.now() }
     let f = std.os.from_raw(c.fd)
     try {
@@ -120,7 +120,7 @@ priv fn receive(mut c: Conn) needs { std.sys.Net, std.sys.Clock } {
     if c.inbox.len() > MAX_HEAD + MAX_BODY + 65536 { c.gone = true }
 }
 
-priv fn serve_requests(mut s: Server, at: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin } {
+priv fn serve_requests(mut s: Server, at: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin, std.os.Libc } {
     while !s.conns[at].parked && !s.conns[at].closing && !s.conns[at].gone && s.conns[at].inbox.len() > 0 {
         match parse_head(s.conns[at].inbox) {
             .More => return,
@@ -166,7 +166,7 @@ priv fn conn_at(s: Server, id: u64) -> Option<u64> {
     .None
 }
 
-priv fn deliver(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin } {
+priv fn deliver(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin, std.os.Libc } {
     s.engine.settle_drains()
     while s.engine.answers.len() > 0 {
         let todo = std.mem.replace(mut s.engine.answers, [])
@@ -183,7 +183,7 @@ priv fn deliver(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, st
     }
 }
 
-priv fn bury(mut s: Server, mut poll: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn bury(mut s: Server, mut poll: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let i: u64 = 0
     while i < s.conns.len() {
         let quiet = now - (if s.conns[i].last < now { s.conns[i].last } else { now })
@@ -202,7 +202,7 @@ priv fn bury(mut s: Server, mut poll: std.sys.Poller, now: u64) needs { std.sys.
     }
 }
 
-pub fn run(mut s: Server, listener: i32, signals: std.sys.SignalWatcher, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, Reap, ballast.host.Darwin } {
+pub fn run(mut s: Server, listener: i32, signals: std.sys.SignalWatcher, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, Reap, ballast.host.Darwin, std.os.Libc } {
     let ready: Vec<std.sys.PollEvent> = []
     while !s.stopping || !s.engine.is_down(std.sys.Clock.now()) {
         let now = std.sys.Clock.now()

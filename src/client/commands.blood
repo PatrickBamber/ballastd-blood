@@ -51,7 +51,7 @@ priv fn connection_options(more: Vec<str>) -> Vec<str> {
     out
 }
 
-pub fn status(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Trouble } {
+pub fn status(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } fails { Trouble } {
     let a = parse_args(args, 1, connection_options([]), ["--json"], 0)?
     if a.command.len() > 0 { fail invalid("status takes no arguments") }
     let e = connection(a, false)?
@@ -87,7 +87,7 @@ priv fn exists(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     std.sys.which(program, .AllowScripts) is .Some(_)
 }
 
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { Trouble } {
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Trouble } {
     let a = parse_args(args, 1, connection_options(["--owner", "--ttl", "--idle-ttl", "--renew-every"]), ["--json"], 1)?
     if a.words.len() != 1 { fail invalid("missing argument 'WORKLOAD'") }
     let ttl = a.number("--ttl")?
@@ -134,7 +134,7 @@ pub fn renew_interval(ttl: f64) -> f64 {
     if period > ttl / 2.0 { ttl / 2.0 } else { period }
 }
 
-pub fn reserve(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random } fails { Trouble } {
+pub fn reserve(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.os.Libc } fails { Trouble } {
     let a = parse_args(args, 1, connection_options(["--pool", "--owner", "--ttl", "--renew-every", "--label", "--cgroup", "--pid", "--wait", "--docker"]), ["--json", "--no-evict", "--scope", "--no-scope"], 1)?
     if a.words.len() != 1 { fail invalid("missing argument 'SIZE'") }
     if a.get("--docker") is .Some(_) { fail unsupported("--docker is not supported by this build: give the container's --cgroup") }

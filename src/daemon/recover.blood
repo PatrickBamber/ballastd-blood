@@ -76,7 +76,7 @@ priv fn replay(mut e: Engine, record: str) fails { StoreError } {
     }
 }
 
-pub fn Engine.recover(mut e: Engine, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin } fails { StoreError } {
+pub fn Engine.recover(mut e: Engine, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin, std.os.Libc } fails { StoreError } {
     let records = Journal.read(path)?
     let boot = ""
     for r in records {

@@ -146,7 +146,7 @@ priv fn initialize(params: std.json.Value) -> str {
     "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"ballastd\",\"title\":\"ballastd\",\"version\":\"${ballast.daemon.VERSION}\"},\"instructions\":\"ballastd coordinates memory-heavy local AI workloads. Call plan_workload before acquire_lease, and always release_lease when finished. For work ballastd does not launch, reserve_memory and always release_reservation.\"}"
 }
 
-priv fn tool_call(mut s: Session, id: str, params: std.json.Value, batch: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
+priv fn tool_call(mut s: Session, id: str, params: std.json.Value, batch: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.os.Libc } {
     let extra: Vec<str> = []
     only(params, ["name", "arguments", "_meta"], mut extra)
     let arguments = ballast.client.member(params, "arguments")
@@ -184,7 +184,7 @@ priv fn is_client_answer(m: std.json.Value) -> bool {
     odd.len() == 0 && keys.contains("id") && keys.contains("result") != keys.contains("error") && ballast.client.member(m, "jsonrpc").as_str() == .Some("2.0")
 }
 
-priv fn handle(mut s: Session, m: std.json.Value, batch: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
+priv fn handle(mut s: Session, m: std.json.Value, batch: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.os.Libc } {
     if !m.is_object() { return .Some(error_text("null", -32600, "Invalid Request", .None)) }
     if is_client_answer(m) { return .None }
     let asks = m.get_view("id") is .Some(_)
@@ -226,7 +226,7 @@ priv fn settle(mut s: Session, key: u64, reply: Option<str>) needs { std.sys.Std
     }
 }
 
-priv fn take_line(mut s: Session, line: [u8], mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process } {
+priv fn take_line(mut s: Session, line: [u8], mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.os.Libc } {
     let blank = true
     for b in line {
         if b > ' ' { blank = false }
@@ -263,7 +263,7 @@ priv fn take_line(mut s: Session, line: [u8], mut poll: std.sys.Poller) needs { 
     }
 }
 
-priv fn move_on(mut s: Session, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+priv fn move_on(mut s: Session, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.os.Libc } {
     let i: u64 = 0
     while i < s.pending.len() {
         let id = s.pending[i].id.clone()
@@ -307,7 +307,7 @@ priv fn move_on(mut s: Session, mut poll: std.sys.Poller) needs { std.sys.Net, s
 
 /// Soon after input has ended, a request for memory that still waits is withdrawn and the helper releases the rest.
 /// Any other call is still answered, but the session does not stay held for it.
-priv fn hurry(mut s: Session) needs { std.sys.Process, std.sys.Net, std.sys.Clock } {
+priv fn hurry(mut s: Session) needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.os.Libc } {
     let now = std.sys.Clock.now()
     if s.over_at == 0 { s.over_at = now + INPUT_GONE_GRACE }
     if now < s.over_at || s.over { return }
@@ -329,7 +329,7 @@ priv fn hurry(mut s: Session) needs { std.sys.Process, std.sys.Net, std.sys.Cloc
     }
 }
 
-pub fn serve(args: Vec<str>) -> u8 needs { std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { ballast.client.Trouble } {
+pub fn serve(args: Vec<str>) -> u8 needs { std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { ballast.client.Trouble } {
     let a = ballast.client.parse_args(args, 1, ["--url", "--uds", "--link", "--token", "--timeout", "--transport"], [], 0)?
     if (a.get("--transport") ?? "stdio") != "stdio" { fail ballast.client.unsupported("only the stdio transport is supported") }
     std.sys.Process.ignore_sigpipe()

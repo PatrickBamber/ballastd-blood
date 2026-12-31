@@ -65,7 +65,7 @@ priv fn write_links(dir: str, links: Vec<Link>) needs { std.sys.Fs } fails { Tro
     std.sys.Fs.write_atomic("$dir/links.json", (move j).done()) ?? fail invalid("cannot write $dir/links.json")
 }
 
-priv fn probe(l: Link) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Trouble } {
+priv fn probe(l: Link) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.os.Libc } fails { Trouble } {
     let e = Endpoint { addr: parse_host(l.host, l.port)?, host: "${l.host}:${l.port}", timeout: 3.0 }
     let v = call(e, "GET", "/health", .None)?
     if text_of(v, "status") != "ok" || member(v, "version").as_str() is .None { fail Trouble { exit: 3, code: "daemon_unreachable", message: "${l.host}:${l.port} does not answer like ballastd" } }
@@ -79,7 +79,7 @@ pub fn endpoint_of(name: str) -> Endpoint needs { std.sys.Env, std.sys.Fs } fail
     fail invalid("no link named '$name'")
 }
 
-pub fn link(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Trouble } {
+pub fn link(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } fails { Trouble } {
     let a = parse_args(args, 1, ["--directory", "--name", "--fingerprint"], ["--json"], 4)?
     let verb = if a.words.len() > 0 { a.words[0].clone() } else { "" }
     let dir = if a.get("--directory") is .Some(d) { d } else { config_dir()? }

@@ -26,7 +26,7 @@ priv fn owner_body(h: Held) -> str {
     "{\"owner\":${quote(h.owner)}}"
 }
 
-priv fn renew(h: Held, e: Endpoint, mut r: Renewal) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+priv fn renew(h: Held, e: Endpoint, mut r: Renewal) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.os.Libc } {
     try {
         let _ = call(e, "POST", "${h.path}/renew", .Some(owner_body(h)))?
         r.last = std.sys.Clock.now()
@@ -45,7 +45,7 @@ priv fn renew(h: Held, e: Endpoint, mut r: Renewal) needs { std.sys.Net, std.sys
     r.next = std.sys.Clock.now() + ballast.text.nanos(h.every)
 }
 
-priv fn release(h: Held, e: Endpoint) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+priv fn release(h: Held, e: Endpoint) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.os.Libc } {
     try {
         let _ = call(e, "DELETE", h.path, .Some(owner_body(h)))?
         say(h, "released ${h.id}")
@@ -62,7 +62,7 @@ priv fn unattributed(h: Held, why: str) needs { std.sys.Stdio } {
     say(h, "${h.id} is unattributed ($why): it stays held in full, on top of whatever the command allocates")
 }
 
-priv fn attribute(h: Held, e: Endpoint, target: str, name: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+priv fn attribute(h: Held, e: Endpoint, target: str, name: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.os.Libc } {
     let boot = if h.boot is .Some(b) { ",\"boot_id\":${quote(b)}" } else { "" }
     let body = "{\"owner\":${quote(h.owner)},$target$boot}"
     try {
@@ -118,7 +118,7 @@ priv fn command_of(h: Held, command: Vec<str>) -> std.sys.Command needs { std.sy
     }
 }
 
-priv fn run_command(h: Held, e: Endpoint, command: Vec<str>, signals: std.sys.SignalWatcher, mut r: Renewal) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Env } {
+priv fn run_command(h: Held, e: Endpoint, command: Vec<str>, signals: std.sys.SignalWatcher, mut r: Renewal) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Env, std.os.Libc } {
     let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
     let child = try {
         std.sys.spawn_io(command_of(h, command), options)?
@@ -159,7 +159,7 @@ priv fn run_command(h: Held, e: Endpoint, command: Vec<str>, signals: std.sys.Si
     }
 }
 
-priv fn hold_open(h: Held, e: Endpoint, signals: std.sys.SignalWatcher, mut r: Renewal) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals } {
+priv fn hold_open(h: Held, e: Endpoint, signals: std.sys.SignalWatcher, mut r: Renewal) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.os.Libc } {
     loop {
         let now = std.sys.Clock.now()
         if now >= r.next {
@@ -174,7 +174,7 @@ priv fn hold_open(h: Held, e: Endpoint, signals: std.sys.SignalWatcher, mut r: R
     }
 }
 
-pub fn supervise(h: Held, e: Endpoint, command: Vec<str>, signals: std.sys.SignalWatcher) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Env } {
+pub fn supervise(h: Held, e: Endpoint, command: Vec<str>, signals: std.sys.SignalWatcher) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Env, std.os.Libc } {
     let now = std.sys.Clock.now()
     let r = Renewal { last: now, next: now + ballast.text.nanos(h.every) }
     let early = std.sys.Signals.try_recv(signals) ?? .None

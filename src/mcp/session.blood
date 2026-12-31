@@ -118,7 +118,7 @@ priv fn take_input(mut inbox: std.bytes.Bytes) -> Option<str> needs { std.sys.St
 }
 
 /// The daemon knows what it granted to the session even if the answer was lost. The ids serve a daemon without sessions.
-priv fn release(e: ballast.client.Endpoint, all: Vec<Holding>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+priv fn release(e: ballast.client.Endpoint, all: Vec<Holding>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.os.Libc } {
     let end = std.sys.Clock.now() + RELEASE_TIME
     if e.session is .Some(id) {
         try { let _ = ballast.client.send(e, "DELETE", "/sessions/$id", .None, CALL_TIMEOUT)? } catch { ballast.client.Trouble { .. } => {} }
@@ -147,7 +147,7 @@ priv fn close_watcher(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
 }
 
 /// The hidden verb `mcp-session`. It reads what the server holds and releases what is left when the input ends.
-pub fn watch() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals } {
+pub fn watch() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.os.Libc } {
     let wanted: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term]
     if ballast.host.is_windows() { wanted.push(std.sys.Signal.Quit) }
     let signals = std.sys.Signals.open(wanted) ?? return 1

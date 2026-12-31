@@ -70,7 +70,7 @@ test "the guard of Linux refuses when the pressure cannot be read, and shows why
 }
 
 test "a request waits in the queue while the guard refuses, but only as long as its patience" {
-    provide { std.Unsafe, std.sys.Clock.Fixed, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+    provide { std.Unsafe, std.sys.Clock.Fixed, std.sys.Fs.Empty, std.sys.Stdio.Null, std.os.Libc } {
         provide { ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin, CannedMac(1) } {
             let e = engine_of()?
             e.cfg.driver = "fake"
@@ -93,7 +93,7 @@ test "a request waits in the queue while the guard refuses, but only as long as 
 }
 
 test "an admission on a Mac under pressure fails with memory_thrashing" {
-    provide { std.Unsafe, std.sys.Clock.Fixed, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+    provide { std.Unsafe, std.sys.Clock.Fixed, std.sys.Fs.Empty, std.sys.Stdio.Null, std.os.Libc } {
         let levels: [u64; 2] = [2, 4]
         for level in levels {
             provide { ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin, CannedMac(level) } {

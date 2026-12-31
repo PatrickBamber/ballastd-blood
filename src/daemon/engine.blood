@@ -736,7 +736,7 @@ pub fn Engine.refused(e: Engine, r: ballast.core.Refusal, name: str, owner: str)
 
 /// Names the new process in the journal before it may run the program of the workload. If the daemon dies first, the gate
 /// closes and the helper ends without starting anything, so no workload can run that the journal does not name.
-priv fn open_gate(mut e: Engine, at: u64, mut child: std.sys.IoChild) needs { std.sys.Fs, ballast.host.DynLib, ballast.host.Darwin, std.sys.Process } fails { Problem } {
+priv fn open_gate(mut e: Engine, at: u64, mut child: std.sys.IoChild) needs { std.sys.Fs, ballast.host.DynLib, ballast.host.Darwin, std.sys.Process, std.os.Libc } fails { Problem } {
     let pid = child.pid()
     let born = (ballast.host.start_ticks(pid) ?? .None) ?? fail problem(502, "driver_error", "the launch helper ended at once")
     let lease = e.procs[at].lease
@@ -757,7 +757,7 @@ priv fn open_gate(mut e: Engine, at: u64, mut child: std.sys.IoChild) needs { st
     }
 }
 
-priv fn launch(mut e: Engine, at: u64, spec: u64, scope: str) -> (u32, u64) needs { std.sys.Fs, std.sys.Process, ballast.host.DynLib, ballast.host.Darwin } fails { Problem } {
+priv fn launch(mut e: Engine, at: u64, spec: u64, scope: str) -> (u32, u64) needs { std.sys.Fs, std.sys.Process, ballast.host.DynLib, ballast.host.Darwin, std.os.Libc } fails { Problem } {
     let base = "${ballast.host.CGROUP_ROOT}$scope"
     let grouped = ballast.host.is_macos()
     if !grouped {
@@ -942,7 +942,7 @@ priv fn snapshot(e: Engine) -> Vec<str> fails { StoreError } {
     out
 }
 
-priv fn commit(mut e: Engine, record: ballast.core.Record) needs { std.sys.Fs } fails { Problem } {
+priv fn commit(mut e: Engine, record: ballast.core.Record) needs { std.sys.Fs, std.os.Libc } fails { Problem } {
     try {
         e.journal.append(line_of(e, record)?)?
     } catch {
@@ -954,7 +954,7 @@ priv fn commit(mut e: Engine, record: ballast.core.Record) needs { std.sys.Fs } 
     }
 }
 
-priv fn grant_lease(mut e: Engine, w: Want, now: u64) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin } fails { Problem } {
+priv fn grant_lease(mut e: Engine, w: Want, now: u64) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin, std.os.Libc } fails { Problem } {
     let id = w.ticket
     let name = lease_name(id)
     let wid = "${e.cfg.specs[w.spec].name[..if e.cfg.specs[w.spec].name.len() > 48 { 48 } else { e.cfg.specs[w.spec].name.len() }]}-${ballast.text.hex12(id)}"
@@ -1009,7 +1009,7 @@ priv fn grant_lease(mut e: Engine, w: Want, now: u64) -> Reply needs { std.sys.F
     Reply { status: 201, body: (move j).done() }
 }
 
-priv fn grant_hold(mut e: Engine, w: Want, now: u64) -> Reply needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Problem } {
+priv fn grant_hold(mut e: Engine, w: Want, now: u64) -> Reply needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { Problem } {
     let id = w.ticket
     let name = hold_name(id)
     let target = w.target.clone() ?? Claim {}
@@ -1068,7 +1068,7 @@ priv fn ended_before(exit: Option<Exit>) -> bool {
 }
 
 /// A workload that has already ended by itself is recorded as exited, whatever asked for the stop.
-pub fn Engine.begin_stop(mut e: Engine, lease: u64, asked: str, cause_kind: str, cause_id: str, cause_spec: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin } {
+pub fn Engine.begin_stop(mut e: Engine, lease: u64, asked: str, cause_kind: str, cause_id: str, cause_spec: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin, std.os.Libc } {
     let .Some(at) = e.proc_at(lease) else { return }
     if e.procs[at].reason.len() > 0 { return }
     let late = has_exited(e, at) && (asked == "owner" || asked == "expired" || asked == "evicted" || asked == "drain" || (asked == "shutdown" && ended_before(e.procs[at].exit)))
@@ -1196,7 +1196,7 @@ priv fn admit_under(pressure: Option<str>) fails { Problem } {
     if pressure is .Some(why) { fail problem(503, "memory_thrashing", "admission blocked: $why") }
 }
 
-priv fn attempt(mut e: Engine, mut w: Want) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin } fails { Problem } {
+priv fn attempt(mut e: Engine, mut w: Want) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin, std.os.Libc } fails { Problem } {
     let label = if w.is_lease { "${e.cfg.specs[w.spec].name}-${ballast.text.hex12(w.ticket)}" } else { hold_name(w.ticket) }
     if e.core.draining && w.is_lease { fail e.refused(.Draining, label, w.owner) }
     try {
@@ -1312,7 +1312,7 @@ priv fn attempt(mut e: Engine, mut w: Want) -> Option<Reply> needs { std.sys.Fs,
 }
 
 /// Requests that waited only for the guard go first once it admits again, so that they do not stand in the way of a new one.
-pub fn Engine.ask(mut e: Engine, move w: Want) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin } {
+pub fn Engine.ask(mut e: Engine, move w: Want) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin, std.os.Libc } {
     if e.held_back && e.thrashing() is .None {
         e.held_back = false
         e.pump(true)
@@ -1334,7 +1334,7 @@ pub fn Engine.ask(mut e: Engine, move w: Want) -> Option<Reply> needs { std.sys.
     reply
 }
 
-pub fn Engine.pump(mut e: Engine, force: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin } {
+pub fn Engine.pump(mut e: Engine, force: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin, std.os.Libc } {
     if e.wants.len() == 0 { return }
     let kept: Vec<Want> = []
     let todo = std.mem.replace(mut e.wants, [])
@@ -1412,7 +1412,7 @@ pub fn Engine.forget_closed(mut e: Engine, now: u64) {
 
 /// Ends what was granted to a session, answered or not. Its id is remembered, so that a request of the session that is
 /// read only after this is refused. The journal does not name sessions: after a restart only the ids release.
-pub fn Engine.close_session(mut e: Engine, session: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin } {
+pub fn Engine.close_session(mut e: Engine, session: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin, std.os.Libc } {
     e.remember_closed(session, std.sys.Clock.now())
     let mine: Option<str> = .Some(session.clone())
     let waiting: Vec<u64> = []
@@ -1443,7 +1443,7 @@ pub fn Engine.close_session(mut e: Engine, session: str) -> Reply needs { std.sy
     Reply { status: 200, body: "{\"reservations\":$released,\"leases\":$stopping}" }
 }
 
-priv fn finish(mut e: Engine, at: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, std.sys.Process, ballast.host.Darwin } {
+priv fn finish(mut e: Engine, at: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, std.sys.Process, ballast.host.Darwin, std.os.Libc } {
     let lease = e.procs[at].lease
     let verified = std.sys.Clock.now()
     let owner = if e.core.job_at(lease) is .Some(i) { e.core.jobs[i].owner.clone() } else { "" }
@@ -1529,7 +1529,7 @@ pub fn Engine.reap(mut e: Engine) needs { Reap, std.sys.Fs, ballast.host.DynLib,
     }
 }
 
-pub fn Engine.look_at_stops(mut e: Engine) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.daemon.Reap, ballast.host.Darwin, std.sys.Process } {
+pub fn Engine.look_at_stops(mut e: Engine) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.daemon.Reap, ballast.host.Darwin, std.sys.Process, std.os.Libc } {
     let any = false
     let i: u64 = 0
     while i < e.procs.len() {
@@ -1578,7 +1578,7 @@ pub fn Engine.look_at_stops(mut e: Engine) -> bool needs { std.sys.Fs, std.sys.C
     any
 }
 
-pub fn Engine.expire(mut e: Engine) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin } {
+pub fn Engine.expire(mut e: Engine) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin, std.os.Libc } {
     let now = std.sys.Clock.now()
     let any = false
     let expired = e.core.expire_holds(now)
@@ -1597,7 +1597,7 @@ pub fn Engine.expire(mut e: Engine) -> bool needs { std.sys.Fs, std.sys.Clock, s
 }
 
 /// Refuses new work for good and stops every workload; reservations stay in the journal.
-pub fn Engine.shut_down(mut e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin } {
+pub fn Engine.shut_down(mut e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin, std.os.Libc } {
     e.core.draining = true
     e.closed = true
     e.leaving = true
@@ -1624,7 +1624,7 @@ pub fn Engine.unnoticed(e: Engine) -> Vec<u64> needs { std.sys.Fs, ballast.host.
     over
 }
 
-pub fn Engine.watch_processes(mut e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin } {
+pub fn Engine.watch_processes(mut e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin, std.os.Libc } {
     for lease in e.unnoticed() { e.begin_stop(lease, "exited", "", "", "") }
 }
 
@@ -1665,7 +1665,7 @@ priv fn evicted_problem(e: Engine, lease: u64, owner: str, now: u64) -> Option<P
     .None
 }
 
-pub fn Engine.renew_lease(mut e: Engine, name: str, owner: str) -> Reply needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+pub fn Engine.renew_lease(mut e: Engine, name: str, owner: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem } {
     let .Some(id) = ballast.text.parse_id(name, "lease-") else { fail problem(404, "unknown_lease", name) }
     let now = std.sys.Clock.now()
     if evicted_problem(e, id, owner, now) is .Some(p) { fail p }
@@ -1715,7 +1715,7 @@ priv fn has_exited(e: Engine, at: u64) -> bool needs { std.sys.Fs, ballast.host.
     !e.is_fake() && (state_of(e, at) ?? ballast.host.ScopeState.Populated) != ballast.host.ScopeState.Populated
 }
 
-pub fn Engine.release_lease(mut e: Engine, name: str, owner: str, wait: bool, conn: u64) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin } fails { Problem } {
+pub fn Engine.release_lease(mut e: Engine, name: str, owner: str, wait: bool, conn: u64) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin, std.os.Libc } fails { Problem } {
     let .Some(id) = ballast.text.parse_id(name, "lease-") else { fail problem(404, "unknown_lease", name) }
     if evicted_problem(e, id, owner, std.sys.Clock.now()) is .Some(p) { fail p }
     for i in 0..e.endings.len() {
@@ -1746,7 +1746,7 @@ pub fn Engine.release_lease(mut e: Engine, name: str, owner: str, wait: bool, co
     }
 }
 
-pub fn Engine.renew_hold(mut e: Engine, name: str, owner: str, ttl: Option<u64>) -> Reply needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+pub fn Engine.renew_hold(mut e: Engine, name: str, owner: str, ttl: Option<u64>) -> Reply needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem } {
     let .Some(id) = ballast.text.parse_id(name, "rsv-") else { fail problem(404, "unknown_reservation", name) }
     let now = std.sys.Clock.now()
     try {
@@ -1761,7 +1761,7 @@ pub fn Engine.renew_hold(mut e: Engine, name: str, owner: str, ttl: Option<u64>)
     Reply { status: 200, body: (move j).done() }
 }
 
-pub fn Engine.attribute_hold(mut e: Engine, name: str, owner: str, cgroup: Option<str>, pid: Option<u32>) -> Reply needs { std.sys.Fs, std.sys.Clock, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin, std.sys.Process } fails { Problem } {
+pub fn Engine.attribute_hold(mut e: Engine, name: str, owner: str, cgroup: Option<str>, pid: Option<u32>) -> Reply needs { std.sys.Fs, std.sys.Clock, ballast.host.DynLib, ballast.host.NvmlCall, ballast.host.Kinship, ballast.host.Darwin, std.sys.Process, std.os.Libc } fails { Problem } {
     let id = ballast.text.parse_id(name, "rsv-") ?? 0
     let target = resolve(cgroup, pid)?
     e.refuse_overlap(target, id)?
@@ -1792,7 +1792,7 @@ pub fn Engine.attribute_hold(mut e: Engine, name: str, owner: str, cgroup: Optio
     Reply { status: 200, body: (move j).done() }
 }
 
-pub fn Engine.release_hold(mut e: Engine, name: str, owner: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+pub fn Engine.release_hold(mut e: Engine, name: str, owner: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { Problem } {
     let .Some(id) = ballast.text.parse_id(name, "rsv-") else { fail problem(404, "unknown_reservation", name) }
     let .Some(at) = e.note_at(id) else { fail problem(404, "unknown_reservation", name) }
     let .Some(i) = e.core.hold_at(id) else { fail problem(404, "unknown_reservation", name) }
@@ -1818,7 +1818,7 @@ pub fn Engine.release_hold(mut e: Engine, name: str, owner: str) -> Reply needs 
     Reply { status: 200, body: (move j).done() }
 }
 
-pub fn Engine.drain(mut e: Engine, conn: u64, close: bool, approved: Option<Vec<str>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin } fails { Problem } {
+pub fn Engine.drain(mut e: Engine, conn: u64, close: bool, approved: Option<Vec<str>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ballast.host.DynLib, ballast.host.Darwin, std.os.Libc } fails { Problem } {
     if e.leaving { fail e.refused(.Draining, "", "") }
     if approved is .Some(names) {
         let extra: Vec<str> = []
