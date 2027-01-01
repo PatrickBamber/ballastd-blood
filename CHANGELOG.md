@@ -2,6 +2,12 @@
 
 What changed for users in each version. Versions 0.2.0 and 0.3.0 were never tagged. All they held is part of 0.3.1.
 
+## 0.3.2
+
+Toolchain bump. This version is built with Blood 0.0.29. The last tagged release, v0.3.1, was built with Blood 0.0.25.
+
+- Configuration: a local time of `23:59:60` on the first day of a month, which used to parse, is now rejected. Found by review, not reproduced.
+
 ## 0.3.1
 
 Everything since `v0.1.0`, with what was prepared as 0.3.0.

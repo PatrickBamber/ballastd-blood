@@ -10,7 +10,7 @@
 
 ## Platform support
 
-Main supports Linux, macOS on Apple Silicon and Windows. `v0.1.0` was for Linux only. Version 0.3.1 covers all three platforms.
+Main supports Linux, macOS on Apple Silicon and Windows. `v0.1.0` was for Linux only. Version 0.3.2 covers all three platforms.
 Versions 0.2.0 and 0.3.0 were never tagged; builds of main reported 0.2.0.
 
 ## Development setup

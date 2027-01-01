@@ -1,6 +1,6 @@
 Package {
     name: "ballast"
-    version: "0.3.1"
+    version: "0.3.2"
     toolchain: "0.0.29"
     entry: "ballast.main"
     caps: [.Stdio, .Env, .Fs, .Net, .Clock, .Process, .Random]

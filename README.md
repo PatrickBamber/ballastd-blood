@@ -22,7 +22,7 @@ Parallel AI coding agents (Claude Code, Codex and similar) and local models comp
 CPU and GPU share it. The daemon hands out leases and memory reservations for that work, and it admits new work
 only when it fits above a safety floor.
 
-It runs on Linux, on macOS with Apple Silicon and natively on Windows. The binary reports version 0.3.1 on every platform.
+It runs on Linux, on macOS with Apple Silicon and natively on Windows. The binary reports version 0.3.2 on every platform.
 What changed in each version is in [CHANGELOG.md](CHANGELOG.md).
 
 This is an experiment. Blood is pre-alpha software (0.0.29 here). Use the Python ballastd for real work.
@@ -118,7 +118,8 @@ The full method, percentiles and limits are in [REPORT.md](REPORT.md).
 | v0.1.0 | Linux | [Released](https://github.com/PatrickBamber/ballastd-blood/releases/tag/v0.1.0) |
 | v0.2.0 | macOS with Apple Silicon | Never tagged, part of v0.3.1, [pull request #1](https://github.com/PatrickBamber/ballastd-blood/pull/1) |
 | v0.3.0 | Windows | Never tagged, part of v0.3.1, [pull request #4](https://github.com/PatrickBamber/ballastd-blood/pull/4) |
-| v0.3.1 | All three | Current version, see the [changelog](CHANGELOG.md) |
+| v0.3.1 | All three | Released |
+| v0.3.2 | All three | Current version, see the [changelog](CHANGELOG.md) |
 
 Versions 0.2.0 and 0.3.0 were never tagged. Builds of main reported 0.2.0, on all three platforms.
 

@@ -1,6 +1,6 @@
 namespace ballast.daemon
 
-pub const VERSION: str = "0.3.1"
+pub const VERSION: str = "0.3.2"
 
 pub fn phase_name(p: ballast.core.Phase) -> str {
     match p {
